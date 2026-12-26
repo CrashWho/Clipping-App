@@ -1,0 +1,32 @@
+[package]
+name = "clipping-gfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+]
+
+# Linux: compositor in wgpu (Vulkan, GL di ripiego).
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan", "gles", "wgsl"] }
+pollster = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+clipping-media = { path = "../clipping-media" }
+image = { version = "0.25", default-features = false, features = ["png"] }

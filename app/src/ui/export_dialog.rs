@@ -1,0 +1,295 @@
+//! Esportazione dall'editor: avvio, avanzamento con Annulla, e "Esporta e carica"
+//! che a fine export apre la finestra dei tag di Fireshare.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clipping_core::playback::unique_name;
+use gpui::{
+    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, deferred, div, px, relative,
+};
+
+use super::editor::secondary;
+use super::shell::{Page, Root};
+use super::{Ui, theme};
+use crate::editor::export::{self, ExportJob};
+use crate::library::Job;
+use crate::ui_logic::file_name;
+
+impl Root {
+    pub(super) fn start_export(&mut self, upload: bool, cx: &mut Context<Self>) {
+        if upload && !cx.global::<Ui>().fireshare_ready {
+            self.show_error(crate::ui_logic::FIRESHARE_MISSING.into(), cx);
+            return;
+        }
+        if self.editor.is_none() {
+            return;
+        }
+        if export::current().is_some() {
+            self.show_error(
+                "C'è già un'esportazione in corso: aspetta che finisca o annullala.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
+        e.preview_pause();
+        let p = e.doc.project.clone();
+        let missing = p.missing_sources();
+        if !missing.is_empty() {
+            let names: Vec<String> = missing
+                .iter()
+                .map(|m| {
+                    m.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            self.show_error(
+                format!(
+                    "Non posso esportare: mancano {}. Toglili dalla timeline.",
+                    names.join(", ")
+                ),
+                cx,
+            );
+            return;
+        }
+        if p.duration_us() <= 0 {
+            self.show_error("La timeline è vuota.".into(), cx);
+            return;
+        }
+        let src = e.clip_path().to_path_buf();
+        let dir = src.parent().map(PathBuf::from).unwrap_or_default();
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".into());
+        let out = unique_name(&dir, &stem, "modifica");
+        let cfg = clipping_core::config::Config::load(&crate::app::config_path());
+        if ExportJob::start(p, out, cfg.codec, cfg.bitrate_mbps, upload).is_some() {
+            self.export_hidden = false;
+            watch(cx);
+        }
+        cx.notify();
+    }
+
+    /// La finestra dell'export copre l'editor.
+    pub(super) fn export_dialog_open(&self) -> bool {
+        self.page == Page::Editor && !self.export_hidden && export::current().is_some()
+    }
+
+    fn exported(&mut self, job: &ExportJob, res: Result<(), String>, cx: &mut Context<Self>) {
+        match res {
+            Ok(()) => {
+                self.show_info(format!("Esportata: {}", file_name(&job.out)), cx);
+                if job.upload {
+                    self.upload_when_indexed(job.out.clone(), cx);
+                }
+            }
+            Err(err) if err == "annullato" => {}
+            Err(err) => self.show_error_action(
+                "Esportazione non riuscita",
+                err,
+                super::notice::Action::RetryExport(job.upload),
+                cx,
+            ),
+        }
+    }
+
+    /// Aspetta che la libreria abbia la clip esportata, poi apre i tag.
+    pub(super) fn upload_when_indexed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..75 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let found = this
+                    .update(cx, |r, cx| {
+                        let id = cx
+                            .global::<Ui>()
+                            .library
+                            .snapshot()
+                            .iter()
+                            .find(|c| c.path == path)
+                            .map(|c| c.id);
+                        if let Some(id) = id {
+                            // I tag si scelgono in libreria: nell'editor Invio
+                            // ed Esc andrebbero all'editor sotto la finestra.
+                            if r.page == Page::Editor {
+                                r.page = Page::Library;
+                            }
+                            r.open_upload_dialog(id, cx);
+                        }
+                        id.is_some()
+                    })
+                    .unwrap_or(true);
+                if found {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn render_export_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let job = export::current()?;
+        let f = job.fraction();
+        let name = file_name(&job.out);
+        if !self.export_dialog_open() {
+            return Some(self.export_pill(&job, cx));
+        }
+        Some(
+            deferred(
+                super::widgets::scrim("export-scrim").child(
+                    super::widgets::dialog_box("export-dlg", 440., 12.)
+                        .child(
+                            div()
+                                .font_family(theme::DISPLAY)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(16.))
+                                .child(if job.upload {
+                                    "Esporto, poi carico su Fireshare"
+                                } else {
+                                    "Esporto la clip"
+                                }),
+                        )
+                        .child(div().text_color(theme::muted()).truncate().child(name))
+                        .child(
+                            div()
+                                .h(px(6.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(theme::line())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(f))
+                                        .rounded_full()
+                                        .bg(theme::bone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(theme::MONO)
+                                        .text_color(theme::dim())
+                                        .child(format!("{:.0}%", f * 100.0)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .child(
+                                            secondary("export-hide", "Continua a lavorare")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.export_hidden = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(secondary("export-cancel", "Annulla").on_click(
+                                            cx.listener(|_, _, _, cx| {
+                                                cancel_export();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        ),
+                ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// Export in sottofondo: una riga in basso con quanto manca.
+    fn export_pill(&self, job: &ExportJob, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .left(px(96.))
+            .bottom(px(28.))
+            .h(px(40.))
+            .max_w(px(420.))
+            .pl(px(18.))
+            .pr(px(6.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme::line_menu())
+            .bg(theme::raised())
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("Esporto {}", file_name(&job.out))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(theme::MONO)
+                    .text_color(theme::muted())
+                    .child(format!("{:.0}%", job.fraction() * 100.0)),
+            )
+            .child(
+                secondary("export-pill-cancel", "Annulla").on_click(cx.listener(|_, _, _, cx| {
+                    cancel_export();
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
+    }
+}
+
+fn cancel_export() {
+    if let Some(j) = export::current() {
+        j.cancel();
+    }
+}
+
+/// Segue l'export fino alla fine, anche se nel frattempo la finestra si
+/// chiude: la clip va comunque in libreria.
+fn watch(cx: &mut Context<Root>) {
+    // Legato all'app, non alla finestra.
+    let app: &mut App = cx;
+    app.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let done = cx.update(|cx| {
+                let end = export::take_finished();
+                let root = super::root_entity(cx);
+                let Some((job, res)) = end else {
+                    if let Some(r) = root {
+                        r.update(cx, |_, cx| cx.notify());
+                    }
+                    return export::current().is_none();
+                };
+                if res.is_ok() {
+                    cx.global::<Ui>().library.send(Job::Add(job.out.clone()));
+                }
+                match root {
+                    Some(r) => r.update(cx, |r, cx| r.exported(&job, res, cx)),
+                    // A finestra chiusa i tag si scelgono alla riapertura.
+                    None if res.is_ok() && job.upload => {
+                        cx.global_mut::<Ui>().upload_later = Some(job.out.clone());
+                    }
+                    None => {}
+                }
+                true
+            });
+            if done.unwrap_or(true) {
+                break;
+            }
+        }
+    })
+    .detach();
+}

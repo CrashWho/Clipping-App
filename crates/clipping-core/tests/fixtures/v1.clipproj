@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "width": 1920,
+  "height": 1080,
+  "fps": 60,
+  "tracks": [
+    {
+      "kind": "Video",
+      "name": "V1",
+      "muted": false,
+      "hidden": false,
+      "volume": 1.0,
+      "items": [
+        {
+          "id": 1,
+          "source": { "Video": { "path": "C:/Clip/a.mp4", "src_dur_us": 10000000, "w": 1920, "h": 1080, "audio": false } },
+          "start_us": 0, "in_us": 0, "dur_us": 10000000, "volume": 1.0,
+          "x": 0.0, "y": 0.0, "scale": 1.0, "opacity": 1.0,
+          "fade_in_us": 0, "fade_out_us": 1000000
+        }
+      ]
+    },
+    {
+      "kind": "Video",
+      "name": "V2",
+      "muted": false,
+      "hidden": false,
+      "volume": 1.0,
+      "items": [
+        {
+          "id": 2,
+          "source": { "Image": { "path": "C:/Clip/img.png", "w": 640, "h": 360 } },
+          "start_us": 2000000, "in_us": 0, "dur_us": 3000000, "volume": 1.0,
+          "x": 1200.0, "y": 60.0, "scale": 0.5, "opacity": 0.8,
+          "fade_in_us": 0, "fade_out_us": 0
+        }
+      ]
+    },
+    {
+      "kind": "Audio",
+      "name": "Gioco",
+      "muted": false,
+      "hidden": false,
+      "volume": 0.5,
+      "items": [
+        {
+          "id": 3,
+          "source": { "Audio": { "path": "C:/Clip/a.mp4", "stream": 1, "src_dur_us": 10000000 } },
+          "start_us": 0, "in_us": 0, "dur_us": 10000000, "volume": 1.0,
+          "x": 0.0, "y": 0.0, "scale": 1.0, "opacity": 1.0,
+          "fade_in_us": 0, "fade_out_us": 0
+        }
+      ]
+    }
+  ],
+  "next_id": 4,
+  "media": ["C:/Clip/a.mp4"]
+}

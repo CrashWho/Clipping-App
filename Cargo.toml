@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/clipping-core", "crates/clipping-capture", "crates/clipping-media", "crates/clipping-audio", "crates/clipping-share", "crates/clipping-gfx", "app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+
+# xattr 0.2.3 (da GPUI via zed-async-tar) non compila con libc recente su
+# Linux: copia con ENOATTR = ENODATA. Su Windows non si usa.
+[patch.crates-io]
+xattr = { path = "third_party/xattr" }

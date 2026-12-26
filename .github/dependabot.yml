@@ -1,0 +1,17 @@
+# Avvisi aggiornamenti, poco rumore.
+# - Versioni: una volta al mese, solo GPUI (bloccata a "=x.y.z" in app/Cargo.toml).
+#   Le altre dipendenze restano ferme al Cargo.lock.
+# - Sicurezza: PR automatiche per qualsiasi dipendenza con falla nota
+#   (l'`allow` qui sotto non le limita). Vanno attivate nelle impostazioni repo.
+# Ogni PR fa girare la CI (build Windows): compila e testa, niente firma/pubblicazione.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: monthly
+    allow:
+      - dependency-name: "gpui"
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "deps"

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Clipping
+GenericName=Registratore di clip
+Comment=Salva gli ultimi momenti di gioco con un tasto
+Exec=clipping
+Icon=clipping
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupWMClass=Clipping
+Actions=Save;
+
+[Desktop Action Save]
+Name=Salva clip
+Exec=clipping --save

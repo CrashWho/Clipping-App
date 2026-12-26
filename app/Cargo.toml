@@ -1,0 +1,88 @@
+[package]
+name = "clipping"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "clipping"
+path = "src/main.rs"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clipping-core = { path = "../crates/clipping-core" }
+clipping-share = { path = "../crates/clipping-share" }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Windows e Linux: interfaccia, motore e editor.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+clipping-audio = { path = "../crates/clipping-audio" }
+clipping-capture = { path = "../crates/clipping-capture" }
+clipping-media = { path = "../crates/clipping-media" }
+clipping-gfx = { path = "../crates/clipping-gfx" }
+gpui = "=0.2.2"
+unicode-segmentation = "1"
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "ico"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.2"
+
+# Linux: titoli, portachiavi, tray, portali, D-Bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+cosmic-text = "0.14"
+tiny-skia = "0.11"
+libc = "0.2"
+oo7 = { version = "0.5", default-features = false, features = ["async-std", "native_crypto"] }
+ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+# Tasto globale via protocollo Wayland xx-hotkey-v1 (niri): stesse versioni
+# già usate da gpui.
+bitflags = "2"
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+
+# Compositor finto per i test del tasto.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]

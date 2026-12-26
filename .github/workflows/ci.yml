@@ -1,0 +1,642 @@
+name: ci
+
+on:
+  # Solo avvio a mano (Actions → ci → Run workflow): niente build a ogni push,
+  # i minuti Actions sono limitati (scelta utente). Dal branch principale la
+  # build va in Beta; da un altro branch compila e basta, senza pubblicare.
+  #
+  # Campo `sessione`: numero di una build Windows già compilata fuori da
+  # GitHub, caricata nel ramo `sessione-<n>`. Con quello non si compila
+  # niente: solo firma e caricamento in Beta (circa 1 minuto Linux).
+  workflow_dispatch:
+    inputs:
+      sessione:
+        description: "Numero della build già compilata (ramo sessione-<n>). Vuoto = compila qui."
+        required: false
+        default: ""
+
+# Un avvio nuovo sullo stesso branch annulla la run vecchia (minuti risparmiati).
+# Sul branch principale no: la run in corso potrebbe pubblicare sul server.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Il token della CI può solo leggere il repo: niente push da una dipendenza
+# compromessa durante la build.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Branch principale: build che va in Beta/stabile.
+  MAIN_REF: refs/heads/main
+  # Il contatore delle run riparte da 1 in questo repo, ma le app installate
+  # accettano solo numeri di build più alti del loro (repo vecchio: 154).
+  # Build = numero della run + BUILD_BASE. Non abbassarlo mai.
+  BUILD_BASE: 200
+
+jobs:
+  # Linux: test di tutto il workspace, AppImage e zip per l'aggiornamento.
+  # Ubuntu 24.04: i binding PipeWire (libspa 0.9) vogliono header >= 1.0
+  # (22.04 ha 0.3.48). L'AppImage gira su glibc >= 2.39.
+  linux:
+    if: inputs.sessione == ''
+    runs-on: ubuntu-24.04
+    env:
+      # Stessa build FFmpeg di BtbN usata per Windows.
+      FFMPEG_TAG: autobuild-2026-11-30-12-45
+      FFMPEG_PATTERN: "linux64-lgpl-shared-8.1.tar.xz"
+      FFMPEG_LINUX_SHA256: ${{ vars.FFMPEG_LINUX_SHA256 }}
+      # appimagetool fissato con hash.
+      APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+      APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+      CLIPPING_UPDATE_URL: ${{ vars.UPDATE_URL }}
+      CLIPPING_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+      # Solo per un cambio di chiave: la build accetta anche questa.
+      CLIPPING_UPDATE_KEY_NEXT: ${{ vars.UPDATE_NEXT_PUBLIC_KEY }}
+    steps:
+      - name: Numero di build
+        shell: bash
+        run: echo "CLIPPING_BUILD=$((GITHUB_RUN_NUMBER + BUILD_BASE))" >> "$GITHUB_ENV"
+      # Il token serve solo al fetch e non resta in .git/config: i build
+      # script delle dipendenze (cargo build) non lo possono leggere.
+      - name: Checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "https://github.com/${{ github.repository }}" "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Pacchetti di sistema
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang libclang-dev nasm pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libxcb1-dev libx11-xcb-dev libfontconfig1-dev libfreetype6-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libva-dev libdrm-dev libdbus-1-dev \
+            libssl-dev libasound2-dev mesa-vulkan-drivers desktop-file-utils
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ env.FFMPEG_TAG }}
+          # Cache salvata solo dal branch principale: i branch la leggono e
+          # basta (niente minuti spesi a ricaricarla).
+          save-if: ${{ github.ref == env.MAIN_REF }}
+      - name: Scarica FFmpeg (shared, LGPL)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=$(gh api "repos/BtbN/FFmpeg-Builds/releases/tags/$FFMPEG_TAG" \
+            --jq ".assets[] | select(.name | endswith(\"$FFMPEG_PATTERN\")) | [.name, .browser_download_url, (.digest // \"\")] | @tsv" | head -n1)
+          [ -n "$asset" ] || { echo "::error::nessun asset $FFMPEG_PATTERN in $FFMPEG_TAG"; exit 1; }
+          IFS=$'\t' read -r name url digest <<< "$asset"
+          echo "FFmpeg: $name"
+          curl -sSL -o ffmpeg.tar.xz "$url"
+          sha=$(sha256sum ffmpeg.tar.xz | cut -d' ' -f1)
+          echo "FFmpeg Linux \`$name\` sha256 \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$digest" ] && [ "$digest" != "sha256:$sha" ]; then echo "::error::hash diverso da GitHub ($digest)"; exit 1; fi
+          if [ -n "$FFMPEG_LINUX_SHA256" ] && [ "${FFMPEG_LINUX_SHA256,,}" != "$sha" ]; then echo "::error::hash diverso da FFMPEG_LINUX_SHA256"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/ff"
+          tar -xJf ffmpeg.tar.xz -C "$RUNNER_TEMP/ff"
+          # Percorso fisso, uguale per ogni versione (lo ricorda la cache).
+          mv "$RUNNER_TEMP"/ff/*/ "$RUNNER_TEMP/ffmpeg-sdk"
+          echo "FFMPEG_DIR=$RUNNER_TEMP/ffmpeg-sdk" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/ffmpeg-sdk/lib" >> "$GITHUB_ENV"
+      - name: Build release
+        run: cargo build --release -p clipping
+      - name: Test
+        run: cargo test --release --workspace
+      - name: AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL -o "$RUNNER_TEMP/appimagetool" "$APPIMAGETOOL_URL"
+          echo "$APPIMAGETOOL_SHA256  $RUNNER_TEMP/appimagetool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          mkdir -p out
+          packaging/linux/build-appimage.sh target/release/clipping "$FFMPEG_DIR" \
+            "$RUNNER_TEMP/appimagetool" "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage"
+          # Prova: l'AppImage parte e risponde (senza desktop: solo --help).
+          APPIMAGE_EXTRACT_AND_RUN=1 env -u LD_LIBRARY_PATH "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage" --help
+          # Zip per l'aggiornamento automatico: dentro c'è Clipping.AppImage.
+          mkdir -p upd && cp "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage" upd/Clipping.AppImage
+          (cd upd && zip -q -0 ../clipping-linux64.zip Clipping.AppImage)
+          ls -la out clipping-linux64.zip
+      # Pacchetto Arch (repo pacman) dalla stessa AppImage. Firma GPG solo
+      # se c'è il segreto ARCH_GPG_KEY (chiave privata armored, senza password).
+      - name: Pacchetto Arch
+        shell: bash
+        env:
+          GPG_KEY: ${{ secrets.ARCH_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q --no-install-recommends pacman-package-manager libarchive-tools zstd fakeroot >/dev/null
+          sudo mkdir -p /var/lib/pacman
+          if [ -n "$GPG_KEY" ] && [ "${{ github.ref }}" = "$MAIN_REF" ]; then
+            printf '%s\n' "$GPG_KEY" | gpg --batch --import
+            export GPG_KEY_ID=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
+          elif [ "${{ github.ref }}" = "$MAIN_REF" ]; then
+            echo "::warning::ARCH_GPG_KEY assente: repo pacman NON firmato"
+          fi
+          PACKAGER="Clipping CI" packaging/arch/build-repo.sh \
+            "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage" "$CLIPPING_BUILD" clipping-beta arch-repo
+          # Chiave pubblica accanto al repo: pacman-key --add clipping.asc.
+          if [ -n "${GPG_KEY_ID:-}" ]; then gpg --batch --armor --export "$GPG_KEY_ID" > arch-repo/clipping.asc; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipping-appimage
+          path: out/*.AppImage
+          if-no-files-found: error
+          retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipping-linux-update
+          path: clipping-linux64.zip
+          if-no-files-found: error
+          retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipping-arch
+          path: arch-repo/
+          if-no-files-found: error
+          retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
+
+  windows:
+    if: inputs.sessione == ''
+    runs-on: windows-latest
+    env:
+      # FFmpeg fissato a una build di fine mese di BtbN (quelle restano
+      # pubblicate), non `latest` che cambia ogni giorno: le DLL finiscono
+      # negli aggiornamenti firmati. Per cambiarla: nuovo tag qui.
+      FFMPEG_TAG: autobuild-2026-11-30-12-45
+      FFMPEG_PATTERN: "*win64-lgpl-shared-8.1.zip"
+      # SHA-256 atteso dello zip (variabile del repo FFMPEG_SHA256). Vuoto:
+      # si controlla solo l'hash che GitHub ha calcolato all'upload.
+      FFMPEG_SHA256: ${{ vars.FFMPEG_SHA256 }}
+      # Dove l'app cerca gli aggiornamenti e con quale chiave pubblica verifica
+      # la firma (variabili del repo, non segrete). Vuote = aggiornamenti spenti.
+      CLIPPING_UPDATE_URL: ${{ vars.UPDATE_URL }}
+      CLIPPING_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+      # Solo per un cambio di chiave: la build accetta anche questa.
+      CLIPPING_UPDATE_KEY_NEXT: ${{ vars.UPDATE_NEXT_PUBLIC_KEY }}
+    steps:
+      - name: Numero di build
+        shell: bash
+        run: echo "CLIPPING_BUILD=$((GITHUB_RUN_NUMBER + BUILD_BASE))" >> "$GITHUB_ENV"
+      # Il token serve solo al fetch e non resta in .git/config: i build
+      # script delle dipendenze (cargo build) non lo possono leggere.
+      - name: Checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "https://github.com/${{ github.repository }}" "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Il build script di ffmpeg-sys salva il percorso di FFmpeg: cache
+          # nuova a ogni cambio di versione.
+          key: ${{ env.FFMPEG_TAG }}
+          save-if: ${{ github.ref == env.MAIN_REF }}
+      - name: Scarica FFmpeg (shared, LGPL)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/$env:FFMPEG_TAG"
+          Write-Host "Asset LGPL shared in ${env:FFMPEG_TAG}:"
+          $rel.assets | Where-Object { $_.name -like "*win64-lgpl-shared*" } | ForEach-Object { Write-Host "  $($_.name)" }
+          $asset = $rel.assets | Where-Object { $_.name -like $env:FFMPEG_PATTERN } | Select-Object -First 1
+          if (-not $asset) { throw "nessun asset $env:FFMPEG_PATTERN in $env:FFMPEG_TAG" }
+          Write-Host "FFmpeg: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip
+          $sha = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "FFmpeg sha256: $sha"
+          "FFmpeg ``$($asset.name)`` sha256 ``$sha``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($asset.digest -and $asset.digest -ne "sha256:$sha") { throw "FFmpeg: hash diverso da quello di GitHub ($($asset.digest))" }
+          if ($env:FFMPEG_SHA256 -and $env:FFMPEG_SHA256.ToLower() -ne $sha) { throw "FFmpeg: hash diverso da FFMPEG_SHA256" }
+          $out = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          Expand-Archive ffmpeg.zip -DestinationPath $out
+          # Percorso fisso, uguale per ogni versione (lo ricorda la cache).
+          $dir = Join-Path $env:RUNNER_TEMP "ffmpeg-sdk"
+          Move-Item (Get-ChildItem $out -Directory | Select-Object -First 1).FullName $dir
+          Write-Host "FFMPEG_DIR=$dir"
+          "FFMPEG_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build release
+        run: cargo build --release --workspace
+      - name: Build esempi
+        run: cargo build --release --workspace --examples
+      # In release: riusa quanto già compilato sopra, niente seconda build debug.
+      - name: Test
+        run: cargo test --release --workspace
+      - name: Prepara dist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/clipping.exe dist/ -ErrorAction Stop
+          Copy-Item target/release/examples/probe.exe dist/ -ErrorAction Stop
+          Copy-Item target/release/examples/record10s.exe dist/ -ErrorAction Stop
+          Copy-Item target/release/examples/compositor_proto.exe dist/ -ErrorAction Stop
+          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" dist/ -ErrorAction Stop
+          # ffmpeg.exe: taglio rapido ed export dell'editor.
+          Copy-Item "$env:FFMPEG_DIR\bin\ffmpeg.exe" dist/ -ErrorAction Stop
+          # Le DLL FFmpeg che l'app carica: senza, l'exe non parte.
+          foreach ($dll in "avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll", "avfilter-*.dll", "ffmpeg.exe") {
+            if (-not (Get-ChildItem dist -Filter $dll)) { throw "DLL FFmpeg mancante in dist: $dll" }
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+      # Installer Inno Setup (già sui runner Windows) e prova silenziosa:
+      # installa in una cartella temporanea, controlla i file, disinstalla.
+      - name: Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $line = Get-Content app/version.txt | Where-Object { $_.Trim() -and -not $_.StartsWith('#') } | Select-Object -First 1
+          $series, $base = $line.Trim() -split '\s+'
+          $ver = "$series.$([int]$env:CLIPPING_BUILD - [int]$base)"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DAppVersion=$ver" "/DSourceDir=$PWD\dist" "/O$PWD\out" "/FClipping-Setup-$env:CLIPPING_BUILD" installer\clipping.iss
+          if ($LASTEXITCODE) { throw "ISCC: $LASTEXITCODE" }
+          $setup = "out\Clipping-Setup-$env:CLIPPING_BUILD.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "clipping-inst"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode) { throw "setup: $($p.ExitCode)" }
+          foreach ($f in "clipping.exe", "ffmpeg.exe", "unins000.exe") {
+            if (-not (Test-Path "$dir\$f")) { throw "installazione senza $f" }
+          }
+          if (Test-Path "$dir\probe.exe") { throw "gli strumenti di prova non vanno installati" }
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          # Il disinstallatore si copia in TEMP e finisce dopo: si aspetta.
+          for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw "la disinstallazione ha lasciato $dir" }
+          Write-Host "installer $ver ok: $((Get-Item $setup).Length) byte"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipping-setup
+          path: out/*.exe
+          if-no-files-found: error
+          # Branch: 1 giorno. Principale: tenuta lunga, ma il job `pulizia`
+          # cancella tutto tranne l'ultima build.
+          retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
+      - name: Zip per l'aggiornamento
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Compress-Archive -Path dist/* -DestinationPath clipping-win64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipping-update
+          path: clipping-win64.zip
+          if-no-files-found: error
+          retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
+
+  # Pubblicazione separata dalla build: i segreti di firma e del server
+  # esistono solo qui, mai nel job che compila codice e dipendenze.
+  # Con `sessione` il job windows è saltato e lo zip arriva dal ramo `sessione-<n>`.
+  publish:
+    needs: windows
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.windows.result == 'success' || (inputs.sessione != '' && needs.windows.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Numero di build
+        shell: bash
+        run: echo "CLIPPING_BUILD=$((GITHUB_RUN_NUMBER + BUILD_BASE))" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.sessione == ''
+        with:
+          name: clipping-update
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.sessione == ''
+        with:
+          name: clipping-setup
+      # Il numero deve essere quello di questa run: così le build compilate
+      # fuori e quelle della CI hanno una numerazione sola, sempre crescente.
+      - name: Build compilata fuori da GitHub
+        if: inputs.sessione != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ inputs.sessione }}
+          URL: ${{ vars.UPDATE_URL }}
+          PUB: ${{ vars.UPDATE_PUBLIC_KEY }}
+          NEXT: ${{ vars.UPDATE_NEXT_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$N" != "$CLIPPING_BUILD" ]; then
+            echo "::error::build $N, ma questa run è la $CLIPPING_BUILD: ricompilare col numero $((CLIPPING_BUILD + 1)) e riavviare"; exit 1
+          fi
+          # curl e non `gh api`: gh rovina i file binari.
+          curl -fsSL --retry 3 -o clipping-win64.zip -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/clipping-win64-$N.zip?ref=sessione-$N"
+          # Exe con aggiornamenti spenti o numero sbagliato: chi lo installa
+          # resterebbe bloccato o si aggiornerebbe all'infinito.
+          python3 - <<'PY'
+          import os, sys, zipfile
+          def no(m): sys.exit(f"::error::{m}")
+          z = zipfile.ZipFile("clipping-win64.zip")
+          if z.testzip(): no("zip rovinato")
+          names = z.namelist()
+          for f in ("clipping.exe", "ffmpeg.exe"):
+              if f not in names: no(f"manca {f} nella radice dello zip")
+          for f in ("avcodec", "avformat", "avutil", "swresample", "swscale", "avfilter"):
+              if not any(n.startswith(f + "-") and n.endswith(".dll") for n in names): no(f"manca {f}-*.dll")
+          exe = z.read("clipping.exe")
+          if not os.environ["URL"] or os.environ["URL"].encode() not in exe: no("exe senza UPDATE_URL: aggiornamenti spenti")
+          if bytes.fromhex(os.environ["PUB"]) not in exe: no("exe senza UPDATE_PUBLIC_KEY: aggiornamenti spenti")
+          if bytes.fromhex(os.environ["NEXT"]) not in exe: no("exe senza UPDATE_NEXT_PUBLIC_KEY: non è una build ponte")
+          if f"clipping-build={os.environ['N']};".encode() not in exe: no("numero di build dell'exe diverso")
+          PY
+      # Manifest firmato con Ed25519. La chiave privata (PEM) è il segreto
+      # UPDATE_SIGNING_KEY; l'app ha dentro la pubblica e rifiuta tutto ciò
+      # che non è firmato con questa.
+      - name: Manifest firmato
+        id: sign
+        shell: bash
+        env:
+          KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          PUB: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEY" ]; then echo "UPDATE_SIGNING_KEY assente: niente manifest"; exit 0; fi
+          n="$CLIPPING_BUILD"
+          zip="clipping-win64-$n.zip"
+          cp clipping-win64.zip "$zip"
+          sha=$(sha256sum "$zip" | cut -d' ' -f1)
+          # Ogni build va nel canale Beta; nello stabile (latest.json) solo
+          # quelle promosse col workflow "promuovi".
+          printf '{"build":%s,"file":"%s","sha256":"%s"}' "$n" "$zip" "$sha" > latest-beta.json
+          # Solo la chiave privata è 600: i file pubblicati devono restare 644,
+          # sftp porta i permessi locali sul server e nginx darebbe 403.
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/k.pem")
+          hex() { od -An -v -tx1 | tr -d ' \n'; }
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in latest-beta.json | hex > latest-beta.json.sig
+          pub=$(openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -outform DER | tail -c 32 | hex)
+          rm -f "$RUNNER_TEMP/k.pem"
+          chmod 644 latest-beta.json latest-beta.json.sig "$zip"
+          # Le build compilate fuori da GitHub non hanno l'installer.
+          setup="Clipping-Setup-$n.exe"
+          if [ -f "$setup" ]; then chmod 644 "$setup"; else setup=""; fi
+          # La chiave del segreto deve essere quella compilata nell'app.
+          if [ "$pub" != "$(echo "$PUB" | tr 'A-F' 'a-f')" ]; then
+            echo "::error::UPDATE_SIGNING_KEY non corrisponde a UPDATE_PUBLIC_KEY ($pub)"; exit 1
+          fi
+          cat latest-beta.json; echo
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "setup=$setup" >> "$GITHUB_OUTPUT"
+      # Caricamento via SFTP sul server: segreti UPDATE_SSH_HOST,
+      # UPDATE_SSH_PORT, UPDATE_SSH_USER, UPDATE_SSH_DIR,
+      # UPDATE_SSH_KEY (chiave privata di un utente che può scrivere solo lì) e
+      # UPDATE_SSH_KNOWN_HOSTS (riga di ssh-keyscan del server). Prima lo zip,
+      # poi firma e manifest con rinomina atomica: l'app non vede mai un
+      # manifest che punta a uno zip non ancora caricato.
+      - name: Carica sul server
+        if: steps.sign.outputs.zip != ''
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
+          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
+          HOST: ${{ secrets.UPDATE_SSH_HOST }}
+          PORT: ${{ secrets.UPDATE_SSH_PORT }}
+          USER_: ${{ secrets.UPDATE_SSH_USER }}
+          DIR: ${{ secrets.UPDATE_SSH_DIR }}
+          ZIP: ${{ steps.sign.outputs.zip }}
+          SETUP: ${{ steps.sign.outputs.setup }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
+          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
+          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          if [ -n "$SETUP" ]; then
+            sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
+          cd $DIR
+          put $SETUP $SETUP.tmp
+          chmod 644 $SETUP.tmp
+          rename $SETUP.tmp $SETUP
+          EOF
+          fi
+          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
+          cd $DIR
+          put $ZIP $ZIP.tmp
+          chmod 644 $ZIP.tmp
+          rename $ZIP.tmp $ZIP
+          put latest-beta.json.sig latest-beta.json.sig.tmp
+          put latest-beta.json latest-beta.json.tmp
+          chmod 644 latest-beta.json.sig.tmp
+          chmod 644 latest-beta.json.tmp
+          rename latest-beta.json.sig.tmp latest-beta.json.sig
+          rename latest-beta.json.tmp latest-beta.json
+          EOF
+          # Tiene gli ultimi 3 zip e installer, più quelli della build stabile.
+          sb=none
+          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest.json $RUNNER_TEMP/stable.json" >/dev/null 2>&1; then
+            sb=$(grep -oE '"build":[0-9]+' "$RUNNER_TEMP/stable.json" | grep -oE '[0-9]+' || echo none)
+          fi
+          list=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR")
+          old=$( { echo "$list" | grep -oE 'clipping-win64-[0-9]+\.zip' | sort -t- -k3 -n | head -n -3
+                   echo "$list" | grep -oE 'Clipping-Setup-[0-9]+\.exe' | sort -t- -k3 -n | head -n -3; } \
+                 | grep -vxF -e "clipping-win64-$sb.zip" -e "Clipping-Setup-$sb.exe" || true)
+          if [ -n "$old" ]; then
+            printf -- "-rm $DIR/%s\n" $old | sftp "${opts[@]}" -b - "$USER_@$HOST" || true
+          fi
+          rm -f "$RUNNER_TEMP/id"
+
+  # Come `publish`, per Linux: manifest firmato `latest-linux-beta.json`,
+  # zip dell'aggiornamento e AppImage. Separato: un errore Linux non ferma
+  # gli aggiornamenti Windows.
+  publish-linux:
+    needs: linux
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Numero di build
+        shell: bash
+        run: echo "CLIPPING_BUILD=$((GITHUB_RUN_NUMBER + BUILD_BASE))" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clipping-linux-update
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clipping-appimage
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clipping-arch
+          path: arch-repo
+      - name: Manifest firmato
+        id: sign
+        shell: bash
+        env:
+          KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          PUB: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEY" ]; then echo "UPDATE_SIGNING_KEY assente: niente manifest"; exit 0; fi
+          n="$CLIPPING_BUILD"
+          zip="clipping-linux64-$n.zip"
+          app="Clipping-$n-x86_64.AppImage"
+          cp clipping-linux64.zip "$zip"
+          sha=$(sha256sum "$zip" | cut -d' ' -f1)
+          # Aggiornamento a pezzi: l'app scarica solo i blocchi cambiati
+          # dell'AppImage (.zsync) e controlla lo SHA-256 firmato qui.
+          sudo apt-get install -y -q zsync >/dev/null
+          zsyncmake -u "$app" -o "$app.zsync" "$app"
+          asha=$(sha256sum "$app" | cut -d' ' -f1)
+          printf '{"build":%s,"file":"%s","sha256":"%s","appimage":"%s","appimage_sha256":"%s","zsync":"%s"}' \
+            "$n" "$zip" "$sha" "$app" "$asha" "$app.zsync" > latest-linux-beta.json
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/k.pem")
+          hex() { od -An -v -tx1 | tr -d ' \n'; }
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in latest-linux-beta.json | hex > latest-linux-beta.json.sig
+          pub=$(openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -outform DER | tail -c 32 | hex)
+          rm -f "$RUNNER_TEMP/k.pem"
+          chmod 644 latest-linux-beta.json latest-linux-beta.json.sig "$zip" "$app" "$app.zsync"
+          if [ "$pub" != "$(echo "$PUB" | tr 'A-F' 'a-f')" ]; then
+            echo "::error::UPDATE_SIGNING_KEY non corrisponde a UPDATE_PUBLIC_KEY ($pub)"; exit 1
+          fi
+          cat latest-linux-beta.json; echo
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+      - name: Carica sul server
+        if: steps.sign.outputs.zip != ''
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
+          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
+          HOST: ${{ secrets.UPDATE_SSH_HOST }}
+          PORT: ${{ secrets.UPDATE_SSH_PORT }}
+          USER_: ${{ secrets.UPDATE_SSH_USER }}
+          DIR: ${{ secrets.UPDATE_SSH_DIR }}
+          ZIP: ${{ steps.sign.outputs.zip }}
+          APP: ${{ steps.sign.outputs.app }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
+          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
+          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
+          cd $DIR
+          put $ZIP $ZIP.tmp
+          chmod 644 $ZIP.tmp
+          rename $ZIP.tmp $ZIP
+          put $APP $APP.tmp
+          chmod 644 $APP.tmp
+          rename $APP.tmp $APP
+          put $APP.zsync $APP.zsync.tmp
+          chmod 644 $APP.zsync.tmp
+          rename $APP.zsync.tmp $APP.zsync
+          put latest-linux-beta.json.sig latest-linux-beta.json.sig.tmp
+          put latest-linux-beta.json latest-linux-beta.json.tmp
+          chmod 644 latest-linux-beta.json.sig.tmp
+          chmod 644 latest-linux-beta.json.tmp
+          rename latest-linux-beta.json.sig.tmp latest-linux-beta.json.sig
+          rename latest-linux-beta.json.tmp latest-linux-beta.json
+          EOF
+          # Tiene gli ultimi 3 zip e AppImage, più quelli della build stabile.
+          sb=none
+          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux.json $RUNNER_TEMP/stable.json" >/dev/null 2>&1; then
+            sb=$(grep -oE '"build":[0-9]+' "$RUNNER_TEMP/stable.json" | grep -oE '[0-9]+' || echo none)
+          fi
+          list=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR")
+          old=$( { echo "$list" | grep -oE 'clipping-linux64-[0-9]+\.zip' | sort -t- -k3 -n | head -n -3
+                   echo "$list" | grep -oE 'Clipping-[0-9]+-x86_64\.AppImage$' | sort -t- -k2 -n | head -n -3
+                   echo "$list" | grep -oE 'Clipping-[0-9]+-x86_64\.AppImage\.zsync' | sort -t- -k2 -n | head -n -3; } \
+                 | grep -vxF -e "clipping-linux64-$sb.zip" -e "Clipping-$sb-x86_64.AppImage" -e "Clipping-$sb-x86_64.AppImage.zsync" || true)
+          if [ -n "$old" ]; then
+            printf -- "-rm $DIR/%s\n" $old | sftp "${opts[@]}" -b - "$USER_@$HOST" || true
+          fi
+          rm -f "$RUNNER_TEMP/id"
+
+      # Repo pacman Beta: $DIR/arch-beta (database clipping-beta). Restano
+      # solo il pacchetto nuovo e quello della build stabile (promuovi lo
+      # collega in $DIR/arch).
+      - name: Repo pacman sul server
+        if: steps.sign.outputs.zip != ''
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
+          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
+          HOST: ${{ secrets.UPDATE_SSH_HOST }}
+          PORT: ${{ secrets.UPDATE_SSH_PORT }}
+          USER_: ${{ secrets.UPDATE_SSH_USER }}
+          DIR: ${{ secrets.UPDATE_SSH_DIR }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
+          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
+          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          cd arch-repo
+          chmod 644 *
+          pkgs=$(ls clipping-*.pkg.tar.zst*)
+          {
+            echo "-mkdir $DIR/arch-beta"
+            echo "cd $DIR/arch-beta"
+            # Prima i pacchetti, poi i database che li nominano.
+            for f in $pkgs; do echo "put $f $f.tmp"; echo "chmod 644 $f.tmp"; echo "rename $f.tmp $f"; done
+            for f in $(ls clipping-beta.*); do echo "put $f $f.tmp"; echo "chmod 644 $f.tmp"; echo "-rm $f"; echo "rename $f.tmp $f"; done
+            if [ -f clipping.asc ]; then
+              for d in arch-beta arch; do
+                echo "-mkdir $DIR/$d"; echo "put clipping.asc $DIR/$d/clipping.asc.tmp"; echo "chmod 644 $DIR/$d/clipping.asc.tmp"
+                echo "-rm $DIR/$d/clipping.asc"; echo "rename $DIR/$d/clipping.asc.tmp $DIR/$d/clipping.asc"
+              done
+            fi
+          } | sftp "${opts[@]}" -b - "$USER_@$HOST"
+          pkg=$(ls clipping-*.pkg.tar.zst)
+          keep=none
+          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch" > "$RUNNER_TEMP/stable.txt" 2>/dev/null; then
+            keep=$(grep -oE 'clipping-[0-9.]+-[0-9]+-x86_64\.pkg\.tar\.zst$' "$RUNNER_TEMP/stable.txt" | head -n1 || echo none)
+          fi
+          list=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch-beta")
+          old=$(echo "$list" | grep -oE 'clipping-[0-9.]+-[0-9]+-x86_64\.pkg\.tar\.zst(\.sig)?$' \
+                | grep -vxF -e "$pkg" -e "$pkg.sig" -e "$keep" -e "$keep.sig" || true)
+          if [ -n "$old" ]; then
+            printf -- "-rm $DIR/arch-beta/%s\n" $old | sftp "${opts[@]}" -b - "$USER_@$HOST" || true
+          fi
+          rm -f "$RUNNER_TEMP/id"
+
+  # Spazio Actions: dopo una build del branch principale restano solo gli
+  # artifact di questa run (l'ultima build). Le build dei branch scadono da sole
+  # dopo 1 giorno. Gira dopo `publish` e `publish-linux`, che li scaricano.
+  pulizia:
+    needs: [publish, publish-linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Cancella artifact vecchi
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.expired == false and .workflow_run.id != $RUN) | .id")
+          n=0
+          for id in $ids; do
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && n=$((n + 1)) || true
+          done
+          echo "artifact vecchi cancellati: $n"

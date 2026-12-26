@@ -1,0 +1,36 @@
+# Pacchetto Arch di Clipping (binario già compilato dalla CI).
+# Non si usa da solo: lo prepara build-repo.sh, che estrae l'AppImage in
+# ./AppDir e passa versione e build con CLIPPING_PKGVER / CLIPPING_BUILD.
+pkgname=clipping
+pkgver=${CLIPPING_PKGVER:-0}
+pkgrel=1
+pkgdesc="Salva gli ultimi momenti di gioco con un tasto, con editor integrato"
+arch=('x86_64')
+url="https://update.vanillacraft.it"
+license=('LicenseRef-proprietary')
+# Le librerie FFmpeg (LGPL) sono dentro il pacchetto, in /usr/lib/clipping:
+# la versione è quella con cui l'app è stata compilata e provata.
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'pipewire' 'libva' 'libdrm' 'vulkan-icd-loader' 'wayland'
+         'fontconfig' 'freetype2' 'xdg-desktop-portal')
+optdepends=('xdg-desktop-portal-gnome: cattura su niri e GNOME'
+            'xdg-desktop-portal-kde: cattura su KDE Plasma'
+            'xdg-desktop-portal-hyprland: cattura su Hyprland'
+            'systemd: token di Fireshare cifrato senza portachiavi')
+options=('!strip' '!debug')
+
+package() {
+  local ad="$startdir/AppDir"
+  install -Dm755 "$ad/usr/bin/clipping" "$pkgdir/usr/lib/clipping/bin/clipping"
+  install -Dm755 "$ad/usr/bin/ffmpeg" "$pkgdir/usr/lib/clipping/bin/ffmpeg"
+  # rpath del binario: $ORIGIN/../lib → /usr/lib/clipping/lib.
+  install -d "$pkgdir/usr/lib/clipping/lib"
+  cp -P "$ad"/usr/lib/*.so.* "$pkgdir/usr/lib/clipping/lib/"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/clipping/bin/clipping "$pkgdir/usr/bin/clipping"
+  install -Dm644 "$ad/usr/share/applications/clipping.desktop" \
+    "$pkgdir/usr/share/applications/clipping.desktop"
+  install -Dm644 "$ad/usr/share/icons/hicolor/256x256/apps/clipping.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/clipping.png"
+  echo "${CLIPPING_BUILD:-0}" > "$pkgdir/usr/lib/clipping/build"
+}

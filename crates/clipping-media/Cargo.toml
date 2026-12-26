@@ -1,0 +1,30 @@
+[package]
+name = "clipping-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+clipping-core = { path = "../clipping-core" }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+clipping-capture = { path = "../clipping-capture" }
+ffmpeg-sys-next = { version = "=8.1.0", default-features = false, features = ["avcodec", "avformat", "swresample", "swscale"] }
+
+# Linux: grafo di filtri per mappare i DMA-BUF in VAAPI e convertire su GPU.
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-sys-next = { version = "=8.1.0", default-features = false, features = ["avfilter"] }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+]
+
+[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+ffmpeg-next = { version = "=8.1.0", default-features = false, features = ["codec", "format"] }
