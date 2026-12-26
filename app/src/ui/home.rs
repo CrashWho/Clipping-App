@@ -154,6 +154,8 @@ fn stage(clip: &Clip, w: f32, cx: &mut Context<Root>) -> gpui::Div {
         )
         .child(
             div()
+                .w(px(w))
+                .flex_none()
                 .flex()
                 .gap(px(16.))
                 .when(w < 560.0, |d| d.flex_col())
@@ -194,7 +196,10 @@ fn stage(clip: &Clip, w: f32, cx: &mut Context<Root>) -> gpui::Div {
                 ),
         )
         .child(
+            // Larghezza fissa: senza, in finestra stretta la riga spariva.
             div()
+                .w(px(w))
+                .flex_none()
                 .flex()
                 .flex_wrap()
                 .gap(px(44.))

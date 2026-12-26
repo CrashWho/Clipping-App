@@ -242,17 +242,12 @@ impl Root {
                             if total == 1 { "progetto" } else { "progetti" }
                         )),
                 )
-                .child(
-                    div()
-                        .ml_auto()
-                        .child(seg(filter, [total, todo, total - todo], cx)),
-                );
+                .child(div().flex_1())
+                .child(seg(filter, [total, todo, total - todo], cx));
+        } else {
+            head = head.child(div().flex_1());
         }
-        head = head.child(
-            div()
-                .when(total == 0, |d| d.ml_auto())
-                .child(new_button(cx)),
-        );
+        head = head.child(new_button(cx));
 
         let thumbs = cx.global::<Ui>().library.thumbs_dir().to_path_buf();
         let rows: Vec<AnyElement> = self

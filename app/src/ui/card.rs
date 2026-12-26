@@ -21,7 +21,7 @@ use crate::upload::UploadState;
 /// Padding interno della card: la miniatura è larga `width - 2 * PAD`.
 pub const PAD: f32 = 8.0;
 /// Altezza della parte sotto la miniatura (titolo e riga del gioco).
-pub const TEXT_H: f32 = 52.0;
+pub const TEXT_H: f32 = 56.0;
 
 /// Altezza totale di una card larga `width`.
 pub fn height(width: f32) -> f32 {
@@ -213,6 +213,7 @@ pub fn card(
                 .child(input)
                 .into_any_element(),
             None => div()
+                .flex_none()
                 .px(px(2.))
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)

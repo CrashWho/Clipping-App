@@ -596,7 +596,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .gap(px(32.))
-                    .px(px(6.))
+                    .px(px(24.))
                     .text_color(theme::muted())
                     .child(if cfg.buffer_on_disk {
                         estimate("Buffer su disco", est.clone())
@@ -737,7 +737,14 @@ impl Root {
                         .child(big),
                 )
                 .when_some(unit, |d, u| {
-                    d.child(div().text_size(px(24.)).text_color(theme::dim()).child(u))
+                    // Rialzata: `items_baseline` allinea i bordi, non le lettere.
+                    d.child(
+                        div()
+                            .pb(px(9.))
+                            .text_size(px(24.))
+                            .text_color(theme::dim())
+                            .child(u),
+                    )
                 })
                 .tooltip(super::shell::tip("Clic per scrivere il valore"))
                 .on_click(cx.listener(move |this, _, window, cx| this.start_typing(k, window, cx)))
@@ -1338,9 +1345,10 @@ impl Root {
                     .child(div().flex_1().min_w_0().child(search)),
             )
             .child(seg)
+            .child(div().flex_1())
             .child(
                 div()
-                    .ml_auto()
+                    .flex_none()
                     .text_size(px(13.))
                     .text_color(theme::muted())
                     .child("Dal più recente"),
@@ -1673,7 +1681,7 @@ impl Root {
             u8::from(cfg.light_theme)
         };
         let mut options: Vec<(u8, SharedString)> = vec![(0, "Scuro".into()), (1, "Chiaro".into())];
-        let mut note: SharedString = "Scuro con i colori del logo, o chiaro".into();
+        let mut note: SharedString = "Grafite scuro, o chiaro".into();
         if cfg!(target_os = "linux") {
             options.push((2, "Matugen".into()));
             note = "Scuro, chiaro, o i colori di matugen".into();

@@ -18,9 +18,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// Messaggio di callback dell'icona (lParam = evento del mouse).
 pub const WM_TRAY: u32 = WM_APP + 1;
 
-/// Segno avorio, per la barra delle applicazioni scura (default di Windows).
+/// Segno chiaro, per la barra delle applicazioni scura (default di Windows).
 const ICON_DARK_BAR: &[u8] = include_bytes!("../assets/tray-scuro.ico");
-/// Segno grafite, per la barra chiara.
+/// Segno scuro, per la barra chiara.
 const ICON_LIGHT_BAR: &[u8] = include_bytes!("../assets/tray-chiaro.ico");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
