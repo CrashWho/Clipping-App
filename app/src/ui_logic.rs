@@ -414,6 +414,14 @@ pub fn media_kind(path: &std::path::Path) -> Option<MediaKind> {
 pub const FIRESHARE_MISSING: &str =
     "Fireshare non è configurato: aggiungi l'indirizzo in Impostazioni → Fireshare.";
 
+/// Titolo da mandare a Fireshare: quello scritto, su una riga e senza
+/// caratteri di controllo; se è vuoto resta `was`.
+pub fn upload_title(typed: &str, was: &str) -> String {
+    let t = typed.replace(|c: char| c.is_control(), " ");
+    let t = t.trim();
+    if t.is_empty() { was } else { t }.to_string()
+}
+
 /// Clip fra `a` e `b` compresi, nell'ordine della griglia (Maiusc+clic).
 /// Se una delle due non c'è più, solo `b`.
 pub fn id_range(order: &[i64], a: i64, b: i64) -> Vec<i64> {
@@ -560,6 +568,14 @@ mod tests {
         assert_eq!(columns(299.0), 1);
         assert_eq!(columns(900.0), 3);
         assert_eq!(columns(1300.0), 4);
+    }
+
+    #[test]
+    fn upload_title_typed_or_kept() {
+        assert_eq!(upload_title("  Ace su Oregon ", "R6"), "Ace su Oregon");
+        assert_eq!(upload_title("R6", "R6"), "R6");
+        assert_eq!(upload_title("   ", "R6"), "R6");
+        assert_eq!(upload_title("a\r\nb", "R6"), "a  b");
     }
 
     #[test]

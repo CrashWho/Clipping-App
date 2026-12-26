@@ -138,15 +138,21 @@ impl Root {
         self.open_upload_dialog(id, cx);
     }
 
-    /// Mette la clip in coda con i tag scelti.
-    pub(super) fn send_upload(&mut self, id: i64, tags: Vec<i64>, cx: &mut Context<Self>) {
+    /// Mette la clip in coda con il titolo e i tag scelti.
+    pub(super) fn send_upload(
+        &mut self,
+        id: i64,
+        title: String,
+        tags: Vec<i64>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(clip) = clip_by_id(cx, id) else {
             return;
         };
         cx.global::<Ui>().uploads.send(UploadReq {
             id,
             path: clip.path.clone(),
-            title: display_title(&clip),
+            title,
             game: Some(clip.game.clone()).filter(|g| !g.is_empty()),
             tags,
         });
@@ -162,6 +168,10 @@ impl Root {
     }
 
     pub(super) fn on_upload_key(&mut self, _: &UploadClip, _: &mut Window, cx: &mut Context<Self>) {
+        // Riaprire la finestra perderebbe i titoli già scritti.
+        if self.upload_dlg.is_some() {
+            return;
+        }
         if self.many() {
             self.close_menu(cx);
             self.upload_many(cx);
@@ -235,7 +245,7 @@ impl Root {
     pub(super) fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu(cx);
-        } else if self.props.take().is_some() || self.upload_dlg.take().is_some() {
+        } else if self.props.take().is_some() || self.close_upload_dialog(cx) {
             cx.notify();
         } else if !self.clear_multi(cx) && !std::mem::take(&mut self.sort_open) {
             self.close_notice(cx);

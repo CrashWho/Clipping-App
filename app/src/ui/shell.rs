@@ -70,8 +70,10 @@ pub struct Root {
     pub(super) sort_open: bool,
     /// Finestra "Proprietà" aperta su questa clip.
     pub(super) props: Option<i64>,
-    /// Finestra "Carica su Fireshare" con i tag.
+    /// Finestra "Carica su Fireshare" con titoli e tag.
     pub(super) upload_dlg: Option<super::upload_dialog::UploadDlg>,
+    /// Finestra appena chiusa: il focus torna alla libreria.
+    pub(super) upload_refocus: bool,
     /// Player aperto (pagina Player).
     pub(super) player: Option<super::player::PlayerView>,
     /// Editor aperto (pagina Editor).
@@ -130,6 +132,7 @@ impl Root {
             sort_open: false,
             props: None,
             upload_dlg: None,
+            upload_refocus: false,
             player: None,
             editor: None,
             export_hidden: false,
@@ -714,7 +717,7 @@ impl Render for Root {
         let content = self.content(window, cx);
         let menu = self.render_menu(cx);
         let props = self.render_props(cx);
-        let upload_dlg = self.render_upload_dialog(cx);
+        let upload_dlg = self.render_upload_dialog(window, cx);
         let export_dlg = self.render_export_dialog(cx);
         let proj_overlay = self.render_projects_overlay(cx);
         let notice = self.render_notice(cx);
