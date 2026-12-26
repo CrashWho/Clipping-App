@@ -69,7 +69,7 @@ pub fn run() {
     let library = match LibraryService::start(
         &app_data().join("library.db"),
         local_data().join("thumbs"),
-        move |ev| lib_bridge.from_library(ev),
+        move |ev| lib_bridge.library_event(ev),
     ) {
         Ok(l) => Arc::new(l),
         Err(e) => {
@@ -82,7 +82,7 @@ pub fn run() {
                 "Non riesco ad aprire l'indice della libreria: i titoli dati alle clip \
                  non verranno salvati. Dettagli nel log."
                     .into(),
-                move |ev| lib_bridge.from_library(ev),
+                move |ev| lib_bridge.library_event(ev),
             ))
         }
     };

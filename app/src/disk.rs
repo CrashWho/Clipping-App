@@ -42,7 +42,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         }
         // SAFETY: riempito dalla chiamata riuscita.
         let st = unsafe { st.assume_init() };
-        Some(st.f_bavail as u64 * st.f_frsize as u64)
+        Some(st.f_bavail * st.f_frsize)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {

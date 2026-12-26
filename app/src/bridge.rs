@@ -117,7 +117,7 @@ impl Bridge {
 
     /// Eventi della libreria: le scadenze vanno anche alla tray, per la
     /// notifica a finestra chiusa.
-    pub fn from_library(&self, ev: UiEvent) {
+    pub fn library_event(&self, ev: UiEvent) {
         if let UiEvent::Expiring(n) = ev {
             self.to_tray(TrayCmd::Expiring(n));
         }

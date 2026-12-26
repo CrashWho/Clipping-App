@@ -73,14 +73,7 @@ impl Root {
         let clips = cx.global::<Ui>().library.snapshot();
         let games = by_game(&clips, 5);
         let total: u64 = games.iter().map(|(_, b)| b).sum();
-        let mut bar = div()
-            .h(px(14.))
-            .w_full()
-            .flex()
-            .gap(px(3.))
-            .rounded_full()
-            .overflow_hidden()
-            .bg(theme::raised());
+        let mut bar = div().h(px(14.)).w_full().flex().gap(px(3.));
         let mut legend = div().flex().flex_wrap().gap_x(px(28.)).gap_y(px(8.));
         for (game, bytes) in &games {
             let color: gpui::Hsla = match game {
@@ -91,7 +84,8 @@ impl Root {
                 div()
                     .h_full()
                     .w(relative(*bytes as f32 / total.max(1) as f32))
-                    .min_w(px(4.))
+                    .min_w(px(6.))
+                    .rounded(px(5.))
                     .bg(color),
             );
             legend = legend.child(
@@ -204,13 +198,14 @@ impl Root {
                          Dopo 7 giorni sono eliminate per sempre.",
                     ),
                 },
-                toggle(
+                // Il margine interno del toggle non sposta il bordo destro.
+                div().mr(px(-10.)).child(toggle(
                     "cleanup-on",
                     on,
                     "",
                     move |this, _, cx| this.toggle_cleanup(on, cx),
                     cx,
-                ),
+                )),
             ),
             line(
                 "Limite",
