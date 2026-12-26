@@ -240,6 +240,15 @@ impl Root {
                             )
                         })
                         .child(
+                            action("sel-star", "Preferite", "P", false)
+                                .bg(theme::surf())
+                                .hover(|s| s.bg(theme::line()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ids = this.multi.clone();
+                                    this.toggle_favorite(ids, cx);
+                                })),
+                        )
+                        .child(
                             action("sel-delete", "Elimina", "Canc", false)
                                 .bg(theme::surf())
                                 .text_color(theme::danger())

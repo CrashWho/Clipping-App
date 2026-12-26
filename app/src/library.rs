@@ -34,6 +34,9 @@ pub enum Job {
     SetFavorite(Vec<i64>, bool),
     /// Limite in GB della pulizia automatica; `None` = spenta.
     SetCleanup(Option<u32>),
+    /// Cambia il limite solo se la pulizia è accesa: spostare lo slider non
+    /// deve mai riaccenderla.
+    SetLimit(u32),
 }
 
 /// Stato della pulizia automatica, per la finestra.
@@ -379,7 +382,7 @@ impl Worker {
                     changed || new_root
                 }
                 job => {
-                    if matches!(job, Job::SetCleanup(_)) {
+                    if matches!(job, Job::SetCleanup(_) | Job::SetLimit(_)) {
                         // L'utente sta guardando: le scadenze si vedono subito.
                         tidy_at = Instant::now();
                     }
@@ -637,6 +640,12 @@ impl Worker {
                     limit: gb,
                     ..Default::default()
                 });
+            }
+            Job::SetLimit(gb) => {
+                if self.index.cleanup().map_err(db_err)?.is_some() {
+                    self.index.set_cleanup(Some(gb)).map_err(db_err)?;
+                    lock(&self.shared.cleanup).limit = Some(gb);
+                }
             }
             Job::SetTitle(id, title) => {
                 let title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -1305,7 +1314,15 @@ mod tests {
         svc.send(Job::SetFavorite(vec![c.id], false));
         settle(&rx);
         assert!(svc.snapshot()[0].expires.is_some());
+        svc.send(Job::SetLimit(50));
+        settle(&rx);
+        assert_eq!(svc.cleanup().limit, Some(50));
+        assert!(svc.snapshot()[0].expires.is_none(), "limite alzato");
+        svc.send(Job::SetLimit(0));
+        settle(&rx);
+        assert!(svc.snapshot()[0].expires.is_some());
         svc.send(Job::SetCleanup(None));
+        svc.send(Job::SetLimit(0));
         settle(&rx);
         assert!(svc.snapshot()[0].expires.is_none());
         assert_eq!(svc.cleanup(), CleanupState::default());

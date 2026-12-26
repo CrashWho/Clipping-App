@@ -34,7 +34,7 @@ actions!(
 /// Contesto delle scorciatoie della libreria fuori dai campi di testo; non
 /// valgono nel player e nell'editor (Canc, Invio, U, F2 lì non devono
 /// toccare la clip).
-const LIB_KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor";
+pub(super) const LIB_KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor";
 /// Come [`LIB_KEYS`] ma anche dentro i campi di testo.
 const LIB_ANY: &str = "Library && !HotkeyCapture && !Player && !Editor";
 
@@ -197,6 +197,14 @@ impl Root {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
                 }
             }
+            MenuItem::Favorite | MenuItem::Unfavorite => {
+                let ids = if self.many() && self.multi.contains(&id) {
+                    self.multi.clone()
+                } else {
+                    vec![id]
+                };
+                self.toggle_favorite(ids, cx)
+            }
             MenuItem::Rename => self.start_rename(id, window, cx),
             MenuItem::OpenFolder => shell_ops::reveal(&clip.path),
             MenuItem::Delete => self.ask_delete(id, cx),
@@ -245,7 +253,10 @@ impl Root {
     pub(super) fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu(cx);
-        } else if self.props.take().is_some() || self.close_upload_dialog(cx) {
+        } else if self.props.take().is_some()
+            || std::mem::take(&mut self.settings.space.ask)
+            || self.close_upload_dialog(cx)
+        {
             cx.notify();
         } else if !self.clear_multi(cx) && !std::mem::take(&mut self.sort_open) {
             self.close_notice(cx);
@@ -312,6 +323,9 @@ impl Root {
             .child(fact("Peso", fmt_size(clip.size_bytes), true))
             .child(fact("File", file, true))
             .child(fact("Cartella", folder, true));
+        if let Some(at) = clip.expires {
+            facts = facts.child(fact("Scade", fmt_when_long(at), false));
+        }
         if let Some(url) = clip.uploaded_url.clone() {
             facts = facts.child(fact("Link", url, true));
         }

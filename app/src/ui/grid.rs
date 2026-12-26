@@ -3,10 +3,11 @@
 use clipping_core::library::{Clip, Filter, fmt_size, games, query};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 
 use super::card::{self, PAD};
+use super::favorites::empty_text;
 use super::menu::Renaming;
 use super::shell::{Page, Root, badge};
 use super::{Ui, theme};
@@ -156,6 +157,10 @@ pub fn empty_library(root: &Root) -> impl IntoElement {
 /// Pagine Libreria e Caricate.
 pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> AnyElement {
     let all = cx.global::<Ui>().library.snapshot();
+    // Tenute tutte: la pillola "In scadenza" non c'è più.
+    if root.lib_filter == Filter::Expiring && all.iter().all(|c| c.expires.is_none()) {
+        root.lib_filter = Filter::All;
+    }
     let filter = root.filter();
     let search = root.search_text(cx);
     let mut list = query(&all, &filter, &search, root.sort);
@@ -182,11 +187,7 @@ pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> A
     let body: AnyElement = if all.is_empty() {
         empty_library(root).into_any_element()
     } else if n == 0 {
-        empty(match filter {
-            Filter::Uploaded if search.is_empty() => "Nessuna clip caricata.",
-            _ => "Nessuna clip trovata.",
-        })
-        .into_any_element()
+        empty(empty_text(&filter, !search.is_empty())).into_any_element()
     } else {
         uniform_list(
             "grid",
@@ -227,38 +228,73 @@ pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> A
         .into_any_element()
 }
 
-/// Pillole filtro: "Tutti" più i giochi.
+/// Pillole filtro: "Tutti", preferite, in scadenza (se ce ne sono), giochi.
 fn chips(root: &Root, all: &[Clip], cx: &mut Context<Root>) -> impl IntoElement {
     let mut row = div().flex().flex_wrap().gap(px(6.)).child(chip(
         "chip-all".into(),
         None,
         "Tutti".into(),
-        root.lib_game.is_none(),
-        cx.listener(|this, _, _, cx| {
-            this.lib_game = None;
-            cx.notify();
-        }),
+        root.lib_filter == Filter::All,
+        pick(Filter::All, cx),
     ));
+    let expiring = all.iter().any(|c| c.expires.is_some());
+    for (id, icon, label, f, show) in [
+        ("chip-fav", "star", "Preferite", Filter::Favorites, true),
+        (
+            "chip-exp",
+            "clock",
+            "In scadenza",
+            Filter::Expiring,
+            expiring,
+        ),
+    ] {
+        if show {
+            let on = root.lib_filter == f;
+            let icon = svg()
+                .path(theme::icon(icon))
+                .size(px(14.))
+                .flex_none()
+                .text_color(if on {
+                    theme::graphite()
+                } else {
+                    theme::muted()
+                });
+            row = row.child(chip(
+                id.into(),
+                Some(icon.into_any_element()),
+                label.into(),
+                on,
+                pick(f, cx),
+            ));
+        }
+    }
     for (g, _) in games(all) {
-        let on = root.lib_game.as_deref() == Some(g.as_str());
-        let pick = g.clone();
+        let f = Filter::Game(g.clone());
         row = row.child(chip(
             format!("chip-{g}").into(),
-            Some(g.clone()),
+            Some(badge(&g, 18.)),
             g.into(),
-            on,
-            cx.listener(move |this, _, _, cx| {
-                this.lib_game = Some(pick.clone());
-                cx.notify();
-            }),
+            root.lib_filter == f,
+            pick(f, cx),
         ));
     }
     row
 }
 
+/// Clic su una pillola: sceglie il filtro.
+fn pick(
+    f: Filter,
+    cx: &mut Context<Root>,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |this, _, _, cx| {
+        this.lib_filter = f.clone();
+        cx.notify();
+    })
+}
+
 fn chip(
     id: SharedString,
-    game: Option<String>,
+    icon: Option<AnyElement>,
     label: SharedString,
     on: bool,
     click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -269,7 +305,7 @@ fn chip(
         .flex()
         .items_center()
         .gap(px(8.))
-        .pl(px(if game.is_some() { 6. } else { 12. }))
+        .pl(px(if icon.is_some() { 8. } else { 12. }))
         .pr(px(12.))
         .rounded_full()
         .text_size(px(13.))
@@ -281,7 +317,7 @@ fn chip(
                 .text_color(theme::muted())
                 .hover(|s| s.text_color(theme::bone()))
         })
-        .when_some(game, |d, g| d.child(badge(&g, 18.)))
+        .children(icon)
         .child(label)
         .on_click(click)
 }

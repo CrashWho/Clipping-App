@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use super::card::{progress, quick, thumb};
+use super::favorites::{expiry_chip, star_icon, star_mark, star_tip};
 use super::grid;
 use super::shell::{Page, Root, tip};
 use super::{Ui, theme};
@@ -150,6 +151,7 @@ fn stage(clip: &Clip, w: f32, cx: &mut Context<Root>) -> gpui::Div {
         .child(
             thumb(clip, &thumbs, w, h, 20.0)
                 .when_some(upload, |d, st| d.child(progress(st, w)))
+                .when(upload.is_none(), |d| d.children(expiry_chip(clip, now)))
                 .child(play),
         )
         .child(
@@ -187,6 +189,28 @@ fn stage(clip: &Clip, w: f32, cx: &mut Context<Root>) -> gpui::Div {
                         .flex()
                         .flex_none()
                         .gap(px(8.))
+                        .child(
+                            div()
+                                .id("hero-star")
+                                .size(px(42.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme::raised())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::line_strong()))
+                                .child(
+                                    svg()
+                                        .path(theme::icon(star_icon(clip.favorite)))
+                                        .size(px(17.))
+                                        .text_color(theme::bone()),
+                                )
+                                .tooltip(tip(star_tip(clip.favorite)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_favorite(vec![id], cx)
+                                })),
+                        )
                         .child(hero_button("hero-edit", "edit", "Modifica").on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.open_editor(id, window, cx)
@@ -285,6 +309,9 @@ fn queue_row(clip: &Clip, on: bool, root: &Root, cx: &mut Context<Root>) -> AnyE
         upload_label(st)
     } else if clip.uploaded_url.is_some() {
         format!("{time}, caricata")
+    } else if let Some(at) = clip.expires {
+        let now = chrono::Local::now().naive_local();
+        clipping_core::cleanup::expiry_label(at, now)
     } else if title != clip.game {
         format!("{time}, {}", clip.game)
     } else {
@@ -327,11 +354,19 @@ fn queue_row(clip: &Clip, on: bool, root: &Root, cx: &mut Context<Root>) -> AnyE
                         .into_any_element(),
                     None => div()
                         .w_full()
-                        .truncate()
-                        .text_size(px(15.))
-                        .line_height(px(22.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .line_height(px(22.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(star_mark(clip.favorite))
                         .into_any_element(),
                 })
                 .child(

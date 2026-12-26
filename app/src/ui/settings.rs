@@ -40,17 +40,19 @@ pub enum Section {
     Audio,
     Hotkey,
     Saving,
+    Space,
     Fireshare,
     Games,
     App,
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Recording,
         Section::Audio,
         Section::Hotkey,
         Section::Saving,
+        Section::Space,
         Section::Fireshare,
         Section::Games,
         Section::App,
@@ -62,6 +64,7 @@ impl Section {
             Section::Audio => "Audio",
             Section::Hotkey => "Tasto e notifiche",
             Section::Saving => "Salvataggio",
+            Section::Space => "Spazio",
             Section::Fireshare => "Fireshare",
             Section::Games => "Giochi",
             Section::App => "App",
@@ -75,6 +78,8 @@ pub enum Knob {
     Buffer,
     Bitrate,
     Volume,
+    /// Limite della pulizia automatica (GB).
+    Cleanup,
 }
 
 impl Knob {
@@ -84,6 +89,7 @@ impl Knob {
             Knob::Buffer => (30, 600, 10),
             Knob::Bitrate => (5, 80, 1),
             Knob::Volume => (0, 100, 5),
+            Knob::Cleanup => clipping_core::cleanup::LIMIT_GB,
         }
     }
 
@@ -92,6 +98,7 @@ impl Knob {
             Knob::Buffer => cfg.buffer_secs,
             Knob::Bitrate => cfg.bitrate_mbps,
             Knob::Volume => (cfg.sound_volume * 100.0).round() as u32,
+            Knob::Cleanup => cfg.cleanup_gb,
         }
     }
 
@@ -100,6 +107,7 @@ impl Knob {
             Knob::Buffer => cfg.buffer_secs = v,
             Knob::Bitrate => cfg.bitrate_mbps = v,
             Knob::Volume => cfg.sound_volume = v as f32 / 100.0,
+            Knob::Cleanup => cfg.cleanup_gb = v,
         }
     }
 
@@ -127,8 +135,8 @@ pub struct Settings {
     saved_root: PathBuf,
     pub drag: Option<Knob>,
     /// Valore che si sta scrivendo da tastiera, col suo campo.
-    editing: Option<(Knob, Entity<TextInput>, Subscription)>,
-    tracks: [Rc<Cell<Bounds<Pixels>>>; 3],
+    pub(super) editing: Option<(Knob, Entity<TextInput>, Subscription)>,
+    tracks: [Rc<Cell<Bounds<Pixels>>>; 4],
     save_task: Option<Task<()>>,
     pending: bool,
     /// Gruppo "Avanzate" di Registrazione aperto.
@@ -142,6 +150,7 @@ pub struct Settings {
     /// Ricerca della sezione Giochi (creata alla prima apertura), col filtro.
     games_search: Option<(Entity<TextInput>, Subscription)>,
     games_filter: GameFilter,
+    pub(super) space: super::space::SpaceView,
 }
 
 /// Tema scelto: scuro/chiaro e, su Linux, i colori di matugen.
@@ -170,8 +179,10 @@ fn device_pairs(mic: bool) -> Vec<(String, String)> {
 }
 
 impl Settings {
-    pub fn load(bridge: Arc<Bridge>) -> Settings {
-        let cfg = Config::load(&config_path());
+    /// `cleanup`: limite della pulizia automatica se è accesa.
+    pub fn load(bridge: Arc<Bridge>, cleanup: Option<u32>) -> Settings {
+        let mut cfg = Config::load(&config_path());
+        cfg.cleanup_gb = cleanup.unwrap_or(cfg.cleanup_gb);
         let saved_root = cfg.save_root.clone().unwrap_or_else(default_save_root);
         apply_theme(&cfg);
         let monitor_size = recorded_monitor_size(&cfg);
@@ -200,7 +211,14 @@ impl Settings {
             rename: None,
             games_search: None,
             games_filter: GameFilter::All,
+            space: Default::default(),
         }
+    }
+
+    /// Limite della pulizia da mandare alla libreria, se è accesa e diverso.
+    pub(super) fn new_limit(&self, lib: &crate::library::LibraryService) -> Option<u32> {
+        let on = lib.cleanup().limit?;
+        (on != self.cfg.cleanup_gb).then_some(self.cfg.cleanup_gb)
     }
 
     fn track(&self, k: Knob) -> Rc<Cell<Bounds<Pixels>>> {
@@ -264,6 +282,10 @@ impl Root {
 
     fn flush_settings(&mut self, cx: &mut Context<Self>) {
         let root = self.settings.flush();
+        let lib = cx.global::<Ui>().library.clone();
+        if let Some(gb) = self.settings.new_limit(&lib) {
+            lib.send(Job::SetLimit(gb));
+        }
         cx.global_mut::<Ui>().fireshare_ready = super::fireshare_ready();
         if let Some(root) = root {
             let ui = cx.global_mut::<Ui>();
@@ -345,7 +367,7 @@ impl Root {
             .into_any_element()
     }
 
-    fn start_typing(&mut self, k: Knob, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_typing(&mut self, k: Knob, window: &mut Window, cx: &mut Context<Self>) {
         let current = k.get(&self.settings.cfg);
         let text = match k {
             Knob::Buffer => fmt_duration(u64::from(current) * 1000),
@@ -393,7 +415,7 @@ impl Root {
         cx.notify();
     }
 
-    fn knob(&mut self, k: Knob, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn knob(&mut self, k: Knob, cx: &mut Context<Self>) -> AnyElement {
         let frac = k.fraction(&self.settings.cfg);
         slider(
             SharedString::from(format!("knob-{k:?}")),
@@ -462,6 +484,7 @@ impl Root {
                     .child(s.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings.section = s;
+                        this.settings.space.reload();
                         cx.notify();
                     })),
             );
@@ -469,6 +492,7 @@ impl Root {
         let tiles = match current {
             Section::Recording => Some(self.recording_tiles(cx)),
             Section::Games => Some(self.games_toolbar(cx)),
+            Section::Space => Some(self.space_usage(cx)),
             _ => None,
         };
         let (title, lead, rows) = match current {
@@ -483,6 +507,11 @@ impl Root {
             Section::Audio => ("Audio", None, self.audio_rows(cx)),
             Section::Hotkey => ("Tasto e notifiche", None, self.hotkey_rows(cx)),
             Section::Saving => ("Salvataggio", None, self.saving_rows(cx)),
+            Section::Space => (
+                "Spazio",
+                Some("Quanto occupano le clip e cosa fare quando sono troppe."),
+                self.space_rows(cx),
+            ),
             Section::Fireshare => (
                 "Fireshare",
                 Some(

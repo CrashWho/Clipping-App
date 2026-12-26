@@ -104,6 +104,9 @@ pub struct Config {
     pub light_theme: bool,
     /// Linux: colori presi da matugen (file scritto dal suo template).
     pub matugen_theme: bool,
+    /// Limite proposto per la pulizia automatica, in GB (10-1000). Se è
+    /// accesa, e con quale limite, lo dice l'indice della libreria.
+    pub cleanup_gb: u32,
 }
 
 /// Risoluzioni di registrazione (altezza), 0 = originale.
@@ -147,6 +150,7 @@ impl Default for Config {
             player_volume: 1.0,
             light_theme: false,
             matugen_theme: false,
+            cleanup_gb: crate::cleanup::DEFAULT_LIMIT_GB,
         }
     }
 }
@@ -296,6 +300,7 @@ impl Config {
             player_volume: 0.0,
             light_theme: false,
             matugen_theme: false,
+            cleanup_gb: 0,
             // Le liste dei giochi le rilegge `follow_game`.
             game_names: BTreeMap::new(),
             blocked_apps: Vec::new(),
@@ -310,6 +315,8 @@ impl Config {
     pub fn normalized(mut self) -> Config {
         self.buffer_secs = self.buffer_secs.clamp(30, 600);
         self.bitrate_mbps = self.bitrate_mbps.clamp(5, 80);
+        let (min, max, _) = crate::cleanup::LIMIT_GB;
+        self.cleanup_gb = self.cleanup_gb.clamp(min, max);
         if !RECORD_HEIGHTS.contains(&self.record_height) {
             self.record_height = 0;
         }

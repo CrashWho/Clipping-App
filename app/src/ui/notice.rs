@@ -25,6 +25,8 @@ enum Kind {
     Error,
     Info,
     Undo,
+    /// Disco quasi pieno: uno solo, sparisce quando torna spazio.
+    Disk,
 }
 
 /// Cosa fa il tasto dell'avviso.
@@ -90,6 +92,15 @@ impl Root {
     pub fn show_info(&mut self, msg: String, cx: &mut Context<Self>) {
         let id = self.push_notice(Kind::Info, None, msg, None, cx);
         self.expire_notice(id, INFO_FOR, cx);
+    }
+
+    /// Disco quasi pieno (titolo e testo), o di nuovo a posto.
+    pub(super) fn disk_notice(&mut self, alert: Option<(String, String)>, cx: &mut Context<Self>) {
+        self.notices.retain(|n| n.kind != Kind::Disk);
+        if let Some((title, msg)) = alert {
+            self.push_notice(Kind::Disk, Some(title), msg, None, cx);
+        }
+        cx.notify();
     }
 
     /// "… spostata nel Cestino · Annulla" per [`UNDO_FOR`].
@@ -241,7 +252,11 @@ impl Root {
             .absolute()
             .right(px(PAD))
             // Sopra la barra della selezione, se c'è.
-            .bottom(px(if self.many() { 92. } else { 28. }))
+            .bottom(px(if self.many() || self.expiring_shown(cx) > 0 {
+                92.
+            } else {
+                28.
+            }))
             .w(px(440.))
             .flex()
             .flex_col()
@@ -254,7 +269,7 @@ impl Root {
 
     fn notice_card(&mut self, n: Notice, cx: &mut Context<Self>) -> impl IntoElement {
         let (border, icon, icon_color) = match n.kind {
-            Kind::Error => (theme::danger(), "alert", theme::danger()),
+            Kind::Error | Kind::Disk => (theme::danger(), "alert", theme::danger()),
             Kind::Info => (theme::ok(), "check", theme::ok()),
             Kind::Undo => (theme::line_menu(), "trash", theme::muted()),
         };
@@ -316,7 +331,7 @@ impl Root {
             )
             .child(body)
             .children(side_action)
-            .when(n.kind == Kind::Error, |d| {
+            .when(matches!(n.kind, Kind::Error | Kind::Disk), |d| {
                 d.child(
                     div()
                         .id(("notice-close", id))
