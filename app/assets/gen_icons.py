@@ -2,59 +2,73 @@
 
   python gen_icons.py <cartella-output>
 
-- app.ico            icona dell'exe: segno su riquadro chiaro, 16-256 px
-- tray-scuro.ico     tray per barra scura, 16-64 px
-- tray-chiaro.ico    tray per barra chiara, 16-64 px
-- logo-64.png        icona app usata dentro l'interfaccia
-- linux/clipping.png icona app per il desktop Linux, 256 px
-- linux/tray-32.png  tray Linux (pannelli scuri)
+- app.ico          icona dell'exe: segno su riquadro grafite, 16-256 px
+- tray-scuro.ico   tray per barra scura (segno avorio), 16-64 px
+- tray-chiaro.ico  tray per barra chiara (segno grafite), 16-64 px
 
-Segno: le due squadre a L con cui si sceglie il ritaglio di una stampa.
-Voci BMP 32 bpp, la 256 in PNG.
+Segno: anello a "C" (il buffer) con l'ultimo tratto staccato e arancio
+(gli ultimi momenti salvati con F8). Voci BMP 32 bpp, la 256 in PNG.
 """
-import io, os, struct, sys
-from PIL import Image, ImageDraw
+import io, math, struct, sys, os
+from PIL import Image, ImageDraw, ImageFilter
 
-INK, BLUE = (21, 24, 29), (47, 91, 234)             # su fondo chiaro
-INK_DARK, BLUE_DARK = (243, 245, 247), (138, 166, 255)  # su fondo scuro
-TILE, EDGE = (243, 245, 247), (214, 219, 226)
-
-
-def squares(x0, side, ss):
-    """Le due squadre in un quadrato di lato `side`, coordinate per `ss`.
-
-    Spessore e lunghezza sono pixel interi: bordi netti anche a 16 px.
-    """
-    w, n = round(side * 0.25), round(side * 0.763)
-    a = [(0, 0), (n, 0), (n - w, w), (w, w), (w, n - w), (0, n)]
-    b = [(side - x, side - y) for x, y in a]
-    return [[((x0 + x) * ss, (x0 + y) * ss) for x, y in p] for p in (a, b)]
+INK = (242, 236, 228)    # avorio  #F2ECE4
+ORA = (255, 106, 26)     # fiamma  #FF6A1A
+GRAF = (23, 24, 29)      # grafite
+BG0, BG1 = (23, 24, 29), (14, 15, 18)
 
 
-def draw_mark(d, x0, side, ss, ink, blue):
-    a, b = squares(x0, side, ss)
-    for pts, c in ((a, ink), (b, blue)):
-        d.polygon(pts, fill=c)
+def sector(cx, cy, r_in, r_out, a, b, s=1.0):
+    n = max(8, int(abs(b - a) * 4))
+    ang = [math.radians(a + (b - a) * i / n) for i in range(n + 1)]
+    out = [(cx + s * r_out * math.cos(t), cy + s * r_out * math.sin(t)) for t in ang]
+    inn = [(cx + s * r_in * math.cos(t), cy + s * r_in * math.sin(t)) for t in reversed(ang)]
+    return out + inn
 
 
-def app_icon(z, ss=32):
-    n = z * ss
-    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+def app_icon(z, ss=8):
+    """Icona app: geometria su griglia 1024."""
+    N, s = 1024 * ss, ss
+    R, W, A0, A1, GAP, OSEG, CX = 292, 108, 40, 320, 11, 62, 22
+    if z <= 32:  # tratto più pieno alle misure piccole
+        W, GAP = 150, 22
+    m = Image.new("L", (N, N), 0)
+    ImageDraw.Draw(m).rounded_rectangle([0, 0, N - 1, N - 1], radius=232 * s, fill=255)
+    g = Image.new("RGB", (N, N))
+    gd = ImageDraw.Draw(g)
+    for y in range(N):
+        t = y / N
+        gd.line([(0, y), (N, y)], fill=tuple(int(BG0[i] * (1 - t) + BG1[i] * t) for i in range(3)))
+    im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    im.paste(g, (0, 0), m)
+    split = A1 - OSEG
+    cx, cy = (512 + CX) * s, 512 * s
+    if z >= 64:
+        gl = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+        ImageDraw.Draw(gl).polygon(sector(cx, cy, R - W / 2, R + W / 2, split + GAP / 2, A1, s), fill=ORA + (110,))
+        gl = gl.filter(ImageFilter.GaussianBlur(46 * s))
+        gl.putalpha(Image.composite(gl.getchannel("A"), Image.new("L", (N, N), 0), m))
+        im = Image.alpha_composite(im, gl)
     d = ImageDraw.Draw(im)
-    r = 0.225 * n
-    d.rounded_rectangle([0, 0, n - 1, n - 1], radius=r, fill=EDGE)
-    e = max(ss // 2, n // 256)
-    d.rounded_rectangle([e, e, n - 1 - e, n - 1 - e], radius=r - e, fill=TILE)
-    m = round(z * (0.19 if z <= 32 else 0.215))
-    draw_mark(d, m, z - 2 * m, ss, INK, BLUE)
-    return im.resize((z, z), Image.BOX)
+    d.polygon(sector(cx, cy, R - W / 2, R + W / 2, A0, split - GAP / 2, s), fill=INK)
+    d.polygon(sector(cx, cy, R - W / 2, R + W / 2, split + GAP / 2, A1, s), fill=ORA)
+    return im.resize((z, z), Image.LANCZOS)
 
 
-def tray_icon(z, ink, blue, ss=32):
-    im = Image.new("RGBA", (z * ss, z * ss), (0, 0, 0, 0))
-    m = max(1, round(z * 0.06))
-    draw_mark(ImageDraw.Draw(im), m, z - 2 * m, ss, ink, blue)
-    return im.resize((z, z), Image.BOX)
+def tray_icon(z, ink, ss=16):
+    N = z * ss
+    im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    ro = 0.49 * N
+    w = (0.48 if z <= 24 else 0.42) * ro
+    ri = ro - w
+    cx, cy = N / 2 + 0.04 * N, N / 2
+    A0, A1 = 44, 316
+    gap = (0.15 * N) / ((ri + ro) / 2) * 180 / math.pi
+    split = A1 - 74
+    d.polygon(sector(cx, cy, ri, ro, A0, split - gap / 2), fill=ink)
+    d.polygon(sector(cx, cy, ri, ro, split + gap / 2, A1), fill=ORA)
+    return im.resize((z, z), Image.LANCZOS)
 
 
 def bmp_entry(im):
@@ -90,9 +104,5 @@ if __name__ == "__main__":
     out = sys.argv[1]
     write_ico(os.path.join(out, 'app.ico'), [app_icon(z) for z in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
     tray = (16, 20, 24, 32, 40, 48, 64)
-    write_ico(os.path.join(out, 'tray-scuro.ico'), [tray_icon(z, INK_DARK, BLUE_DARK) for z in tray])
-    write_ico(os.path.join(out, 'tray-chiaro.ico'), [tray_icon(z, INK, BLUE) for z in tray])
-    app_icon(64).save(os.path.join(out, 'logo-64.png'))
-    os.makedirs(os.path.join(out, 'linux'), exist_ok=True)
-    app_icon(256).save(os.path.join(out, 'linux', 'clipping.png'))
-    tray_icon(32, INK_DARK, BLUE_DARK).save(os.path.join(out, 'linux', 'tray-32.png'))
+    write_ico(os.path.join(out, 'tray-scuro.ico'), [tray_icon(z, INK) for z in tray])
+    write_ico(os.path.join(out, 'tray-chiaro.ico'), [tray_icon(z, GRAF) for z in tray])

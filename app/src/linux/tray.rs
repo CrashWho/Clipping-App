@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use anyhow::{Result, anyhow};
 use ksni::blocking::TrayMethods;
 
-/// Icona: segno chiaro (pannelli scuri, i più comuni).
+/// Icona: segno avorio (pannelli scuri, i più comuni).
 const ICON: &[u8] = include_bytes!("../../assets/linux/tray-32.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
