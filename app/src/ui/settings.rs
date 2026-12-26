@@ -1673,7 +1673,7 @@ impl Root {
             u8::from(cfg.light_theme)
         };
         let mut options: Vec<(u8, SharedString)> = vec![(0, "Scuro".into()), (1, "Chiaro".into())];
-        let mut note: SharedString = "Scuro con i colori del logo, o chiaro".into();
+        let mut note: SharedString = "Grafite scuro, o chiaro".into();
         if cfg!(target_os = "linux") {
             options.push((2, "Matugen".into()));
             note = "Scuro, chiaro, o i colori di matugen".into();

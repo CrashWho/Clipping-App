@@ -1,5 +1,5 @@
-//! Anello del buffer, spesso e con i capi tagliati come il segno del logo:
-//! si riempie di avorio, dopo F8 diventa arancio. C'è anche il segno stesso.
+//! Anello del buffer, spesso e con i capi tagliati: si riempie di avorio,
+//! dopo F8 diventa arancio. C'è anche il segno del logo.
 //! Al centro l'icona del gioco registrato, o il segno di pausa.
 
 use std::f32::consts::TAU;
@@ -104,38 +104,43 @@ fn ring(status: &BufferStatus, size: Pixels) -> impl IntoElement {
     .flex_none()
 }
 
-/// Segno del logo: arco avorio aperto a destra e il taglio arancio in alto.
+/// Segno del logo: due squadre a L, una chiara e una blu, che chiudono il
+/// ritaglio al centro.
 pub fn mark(size: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            // Griglia 24×24: squadra in alto a sinistra, l'altra è la stessa
+            // girata di mezzo giro.
+            const L: [(f32, f32); 6] = [
+                (2.5, 2.5),
+                (17.0, 2.5),
+                (12.25, 7.25),
+                (7.25, 7.25),
+                (7.25, 12.25),
+                (2.5, 17.0),
+            ];
             let s = f32::from(bounds.size.width) / 24.0;
             let o = bounds.origin;
-            const R: f32 = 8.0;
-            const W: f32 = 4.4;
-            // Angoli in gradi, senso orario da ore 3 (come lo schermo).
-            let arc = |from: f32, to: f32| {
-                let steps = ((to - from).abs() / 3.0).ceil().max(1.0) as usize;
-                let mut b = PathBuilder::stroke(px(W * s));
-                for k in 0..=steps {
-                    let a = (from + (to - from) * k as f32 / steps as f32).to_radians();
-                    let p = point(
-                        o.x + px((12.0 + R * a.cos()) * s),
-                        o.y + px((12.0 + R * a.sin()) * s),
-                    );
+            let shape = |turned: bool| {
+                let mut b = PathBuilder::fill();
+                for (k, (x, y)) in L.into_iter().enumerate() {
+                    let (x, y) = if turned { (24.0 - x, 24.0 - y) } else { (x, y) };
+                    let p = point(o.x + px(x * s), o.y + px(y * s));
                     if k == 0 {
                         b.move_to(p);
                     } else {
                         b.line_to(p);
                     }
                 }
+                b.close();
                 b.build().ok()
             };
-            if let Some(p) = arc(-108.0, -320.0) {
+            if let Some(p) = shape(false) {
                 window.paint_path(p, theme::bone());
             }
-            if let Some(p) = arc(-84.0, -40.0) {
-                window.paint_path(p, theme::flame());
+            if let Some(p) = shape(true) {
+                window.paint_path(p, theme::logo());
             }
         },
     )

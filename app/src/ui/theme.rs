@@ -1,4 +1,4 @@
-//! Token di Gesso: colori del logo (grafite, avorio, fiamma) in scuro, e la
+//! Token di Gesso: grafite, avorio e fiamma in scuro, e la
 //! variante chiara opzionale. L'arancio resta solo per il salvataggio.
 
 use std::borrow::Cow;
@@ -70,7 +70,7 @@ fn pick_a(alpha: u8, dark: u32, light: u32) -> Rgba {
     rgba(if is_light() { light } else { dark })
 }
 
-/// Fondo della finestra (grafite del logo).
+/// Fondo della finestra (grafite).
 pub fn graphite() -> Rgba {
     pick(|p| p.graphite, 0x111216, 0xf6f7f9)
 }
@@ -92,7 +92,7 @@ pub fn line_menu() -> Rgba {
 pub fn line_strong() -> Rgba {
     pick(|p| p.line_strong, 0x3a3d45, 0xc9ced6)
 }
-/// Testo principale (avorio del logo) e tasti pieni.
+/// Testo principale (avorio) e tasti pieni.
 pub fn bone() -> Rgba {
     pick(|p| p.bone, 0xf2ece4, 0x14171c)
 }
@@ -103,8 +103,12 @@ pub fn muted() -> Rgba {
 pub fn dim() -> Rgba {
     pick(|p| p.dim, 0x908b83, 0x666c77)
 }
-/// Fiamma del logo: solo dove una clip viene salvata (col tema esterno,
-/// il suo colore principale).
+/// Blu del logo, solo nel segno (col tema esterno, il suo colore principale).
+pub fn logo() -> Rgba {
+    pick(|p| p.flame, 0x8aa6ff, 0x2f5bea)
+}
+/// Fiamma: solo dove una clip viene salvata (col tema esterno, il suo
+/// colore principale).
 pub fn flame() -> Rgba {
     pick(|p| p.flame, 0xff6a1a, 0xff6a1a)
 }
