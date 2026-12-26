@@ -144,6 +144,18 @@ pub fn stage_width(width: f32, height: f32, below: f32) -> Option<f32> {
     Some(side.min(by_height).clamp(400.0, STAGE_MAX).floor())
 }
 
+/// Notifica "in scadenza": titolo e testo.
+pub fn expiring_text(n: usize) -> (String, String) {
+    (
+        format!("{n} clip in scadenza"),
+        format!(
+            "{} tra 7 giorni. Con la stella {} tieni.",
+            if n == 1 { "Eliminata" } else { "Eliminate" },
+            if n == 1 { "la" } else { "le" }
+        ),
+    )
+}
+
 /// Colonne della griglia per una larghezza di contenuto in pixel.
 pub fn columns(width_px: f32) -> usize {
     ((width_px / 300.0).floor() as usize).max(1)
@@ -550,6 +562,8 @@ mod tests {
             bitrate_kbps: 20_300,
             audio_tracks: 1,
             uploaded_url: None,
+            favorite: false,
+            expires: None,
             edited: None,
         }
     }

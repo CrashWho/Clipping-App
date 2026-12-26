@@ -1,5 +1,6 @@
 //! Logica pura di Clipping (portabile, testabile su Linux).
 pub mod av1;
+pub mod cleanup;
 pub mod config;
 pub mod cube;
 pub mod export;

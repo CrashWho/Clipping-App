@@ -9,6 +9,10 @@ use zbus::zvariant::Value;
 pub enum Kind {
     Saved,
     Error,
+    /// Notizia (clip in scadenza).
+    Info,
+    /// Avviso da leggere (disco quasi pieno).
+    Warning,
 }
 
 pub struct Toast {
@@ -26,7 +30,11 @@ impl Toast {
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert(
             "urgency",
-            Value::U8(if kind == Kind::Error { 1 } else { 0 }),
+            Value::U8(if matches!(kind, Kind::Error | Kind::Warning) {
+                1
+            } else {
+                0
+            }),
         );
         // Niente suono del desktop: c'è già il nostro.
         hints.insert("suppress-sound", Value::Bool(true));
@@ -34,8 +42,8 @@ impl Toast {
         // transitorie quando non possono mostrarle subito.
         hints.insert("desktop-entry", Value::from("clipping"));
         let icon = match kind {
-            Kind::Saved => "clipping",
-            Kind::Error => "dialog-warning",
+            Kind::Saved | Kind::Info => "clipping",
+            Kind::Error | Kind::Warning => "dialog-warning",
         };
         let reply = self
             .conn
@@ -52,7 +60,10 @@ impl Toast {
                     subtitle,
                     Vec::<&str>::new(),
                     hints,
-                    3_000i32,
+                    match kind {
+                        Kind::Saved | Kind::Error => 3_000i32,
+                        Kind::Info | Kind::Warning => 6_000,
+                    },
                 ),
             )
             .context("Notify")?;

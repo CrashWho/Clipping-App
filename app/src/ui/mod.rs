@@ -228,6 +228,7 @@ fn handle(ev: UiEvent, cx: &mut App) {
         UiEvent::ClipSaved(_)
         | UiEvent::LibraryChanged
         | UiEvent::Uploads
+        | UiEvent::Expiring(_)
         | UiEvent::UpdateReady(_) => {
             if let Some(root) = root_entity(cx) {
                 root.update(cx, |_, cx| cx.notify());
