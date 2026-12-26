@@ -34,7 +34,7 @@ pub fn row(
     let ui = cx.global::<Ui>();
     let thumbs = ui.library.thumbs_dir().to_path_buf();
     let uploads = ui.uploads.states();
-    let mut r = div().flex().gap(px(GAP)).ml(px(-PAD));
+    let mut r = div().flex().gap(px(GAP));
     for c in clips {
         let editing = rename.filter(|r| r.id == c.id).map(|r| r.input.clone());
         r = r.child(card::card(
@@ -167,7 +167,9 @@ pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> A
     };
     let mut head = rowhead(&title, &list);
     if root.page == Page::Library && !all.is_empty() {
-        head = head.child(chips(root, &all, cx));
+        // Spazio elastico e non `ml_auto`: col margine automatico il layout perde
+        // i gap della riga e l'ordine finiva attaccato ai filtri.
+        head = head.child(div().flex_1()).child(chips(root, &all, cx));
     } else {
         head = head.child(div().flex_1());
     }
@@ -207,6 +209,8 @@ pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> A
             ),
         )
         .track_scroll(root.grid_scroll.clone())
+        // Le miniature si allineano al titolo: il padding delle card sta fuori.
+        .mx(px(-PAD))
         .flex_1()
         .into_any_element()
     };
@@ -225,7 +229,7 @@ pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> A
 
 /// Pillole filtro: "Tutti" più i giochi.
 fn chips(root: &Root, all: &[Clip], cx: &mut Context<Root>) -> impl IntoElement {
-    let mut row = div().ml_auto().flex().flex_wrap().gap(px(6.)).child(chip(
+    let mut row = div().flex().flex_wrap().gap(px(6.)).child(chip(
         "chip-all".into(),
         None,
         "Tutti".into(),
