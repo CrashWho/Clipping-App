@@ -50,6 +50,8 @@ jobs:
       # appimagetool fissato con hash.
       APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
       APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+      # Repo pacman solo con la chiave GPG: mai pacchetti non firmati.
+      ARCH: ${{ secrets.ARCH_GPG_KEY != '' }}
       CLIPPING_UPDATE_URL: ${{ vars.UPDATE_URL }}
       CLIPPING_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
       # Solo per un cambio di chiave: la build accetta anche questa.
@@ -128,21 +130,20 @@ jobs:
           mkdir -p upd && cp "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage" upd/Clipping.AppImage
           (cd upd && zip -q -0 ../clipping-linux64.zip Clipping.AppImage)
           ls -la out clipping-linux64.zip
-      # Pacchetto Arch (repo pacman) dalla stessa AppImage. Firma GPG solo
-      # se c'è il segreto ARCH_GPG_KEY (chiave privata armored, senza password).
+      # Pacchetto Arch (repo pacman) dalla stessa AppImage. Si fa solo se c'è
+      # il segreto ARCH_GPG_KEY (chiave privata armored, senza password).
       - name: Pacchetto Arch
+        if: env.ARCH == 'true'
         shell: bash
         env:
           GPG_KEY: ${{ secrets.ARCH_GPG_KEY }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y -q --no-install-recommends pacman-package-manager libarchive-tools zstd fakeroot >/dev/null
+          sudo apt-get install -y -q --no-install-recommends pacman-package-manager makepkg libarchive-tools zstd fakeroot >/dev/null
           sudo mkdir -p /var/lib/pacman
-          if [ -n "$GPG_KEY" ] && [ "${{ github.ref }}" = "$MAIN_REF" ]; then
+          if [ "${{ github.ref }}" = "$MAIN_REF" ]; then
             printf '%s\n' "$GPG_KEY" | gpg --batch --import
             export GPG_KEY_ID=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
-          elif [ "${{ github.ref }}" = "$MAIN_REF" ]; then
-            echo "::warning::ARCH_GPG_KEY assente: repo pacman NON firmato"
           fi
           PACKAGER="Clipping CI" packaging/arch/build-repo.sh \
             "out/Clipping-$CLIPPING_BUILD-x86_64.AppImage" "$CLIPPING_BUILD" clipping-beta arch-repo
@@ -161,6 +162,7 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: env.ARCH == 'true'
         with:
           name: clipping-arch
           path: arch-repo/
@@ -467,6 +469,8 @@ jobs:
     needs: linux
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      ARCH: ${{ secrets.ARCH_GPG_KEY != '' }}
     steps:
       - name: Numero di build
         shell: bash
@@ -478,6 +482,7 @@ jobs:
         with:
           name: clipping-appimage
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: env.ARCH == 'true'
         with:
           name: clipping-arch
           path: arch-repo
@@ -570,7 +575,7 @@ jobs:
       # solo il pacchetto nuovo e quello della build stabile (promuovi lo
       # collega in $DIR/arch).
       - name: Repo pacman sul server
-        if: steps.sign.outputs.zip != ''
+        if: steps.sign.outputs.zip != '' && env.ARCH == 'true'
         shell: bash
         env:
           SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}

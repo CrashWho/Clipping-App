@@ -9,7 +9,7 @@
 //! è un processo a parte: lo stato "pronto" si legge dal disco.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,8 @@ const fn parse_key(s: Option<&str>) -> Option<[u8; 32]> {
 /// Build scaricata e pronta da applicare.
 static READY: Mutex<Option<(u32, PathBuf)>> = Mutex::new(None);
 static READY_BUILD: AtomicU32 = AtomicU32::new(0);
+/// File già sostituiti e versione nuova avviata: questo processo sta uscendo.
+static APPLIED: AtomicBool = AtomicBool::new(false);
 
 fn work_dir() -> PathBuf {
     crate::app::local_data().join("update")
@@ -253,15 +255,24 @@ fn ready() -> Option<(u32, PathBuf)> {
 }
 
 /// Applica l'aggiornamento pronto e avvia la nuova versione. Il chiamante
-/// poi chiude l'app.
+/// poi chiude l'app. Un secondo clic mentre l'app si chiude non rifà niente:
+/// la cartella dell'aggiornamento non c'è più e darebbe "os error 3".
 pub fn apply_ready() -> Result<(), String> {
+    if APPLIED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let (_, staged) = ready().ok_or("nessun aggiornamento pronto")?;
     let install = install_dir().ok_or("cartella dell'app sconosciuta")?;
-    apply_and_relaunch(&staged, &install)
+    apply_and_relaunch(&staged, &install)?;
+    APPLIED.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// Build pronta da installare, se c'è.
 pub fn ready_build() -> Option<u32> {
+    if APPLIED.load(Ordering::Acquire) {
+        return None;
+    }
     match READY_BUILD.load(Ordering::Acquire) {
         0 if cfg!(windows) => None,
         0 => ready().map(|(b, _)| b),
@@ -289,6 +300,9 @@ pub fn check_now() {
 
 /// Controllo condiviso: `force` = ciclo delle 6 ore (ignora l'intervallo).
 fn try_check(force: bool) {
+    if APPLIED.load(Ordering::Acquire) {
+        return;
+    }
     let Some((url, keys, notify)) = CHECKER.get() else {
         return;
     };

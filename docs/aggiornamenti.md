@@ -34,7 +34,7 @@ clipping-win64-<n>.zip   (ultimi 3)
 | `UPDATE_SSH_DIR` | segreto | cartella sul server |
 | `UPDATE_SSH_KEY` | segreto | chiave privata SSH dell'utente di caricamento |
 | `UPDATE_SSH_KNOWN_HOSTS` | segreto | output di `ssh-keyscan -p <porta> <host>` |
-| `ARCH_GPG_KEY` | segreto | chiave GPG del repo pacman ([Linux](linux.md)) |
+| `ARCH_GPG_KEY` | segreto | facoltativo: chiave GPG del repo pacman ([Linux](linux.md)); senza, il pacchetto Arch non si fa |
 | `FFMPEG_SHA256`, `FFMPEG_LINUX_SHA256` | variabile | facoltative: hash atteso di FFmpeg |
 
 Manca un valore → il passo relativo si salta, la build va avanti.

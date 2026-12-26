@@ -802,7 +802,11 @@ fn update_bar(cx: &mut Context<Root>) -> impl IntoElement {
                     }
                     this.save_editor();
                     match crate::updater::apply_ready() {
-                        Ok(()) => cx.global::<Ui>().bridge.to_tray(TrayCmd::Quit),
+                        Ok(()) => {
+                            cx.global::<Ui>().bridge.to_tray(TrayCmd::Quit);
+                            // La barra sparisce mentre l'app si chiude.
+                            cx.notify();
+                        }
                         Err(e) => this.show_error(format!("Aggiornamento non riuscito: {e}"), cx),
                     }
                 },
