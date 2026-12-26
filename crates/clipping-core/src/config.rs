@@ -89,7 +89,7 @@ pub struct Config {
     /// Eseguibile (minuscolo) → ultima volta che il gioco è stato catturato
     /// (secondi Unix), per ordinare la sezione Giochi.
     pub last_played: BTreeMap<String, i64>,
-    /// Indirizzo del server Fireshare (il token sta nel Credential Manager).
+    /// Indirizzo del server Fireshare, vuoto finché non lo scrive l'utente (il token sta nel Credential Manager).
     pub fireshare_url: String,
     /// Controlla e scarica da solo le nuove build.
     pub auto_update: bool,
@@ -140,7 +140,7 @@ impl Default for Config {
             renamed: BTreeMap::new(),
             seen_games: BTreeMap::new(),
             last_played: BTreeMap::new(),
-            fireshare_url: DEFAULT_FIRESHARE.into(),
+            fireshare_url: String::new(),
             auto_update: true,
             beta_updates: false,
             editor_preview: 720,
@@ -150,9 +150,6 @@ impl Default for Config {
         }
     }
 }
-
-/// Server Fireshare predefinito.
-pub const DEFAULT_FIRESHARE: &str = "https://clip.vanillacraft.it";
 
 /// Indirizzo pulito: spazi e `/` finali tolti, `https://` se manca lo schema.
 pub fn normalize_url(s: &str) -> String {
@@ -402,8 +399,8 @@ mod tests {
     #[test]
     fn fireshare_url_normalized() {
         assert_eq!(
-            normalize_url(" clip.vanillacraft.it/ "),
-            "https://clip.vanillacraft.it"
+            normalize_url(" clip.example.org/ "),
+            "https://clip.example.org"
         );
         assert_eq!(
             normalize_url("http://192.168.1.5:8080//"),
@@ -464,7 +461,7 @@ mod tests {
     #[test]
     fn default_url_and_auto_update() {
         let c = Config::default();
-        assert_eq!(c.fireshare_url, "https://clip.vanillacraft.it");
+        assert_eq!(c.fireshare_url, "", "nessun server di base");
         assert!(c.auto_update);
         assert!(!c.beta_updates, "di base solo le build stabili");
         let p = tmp("fs");
