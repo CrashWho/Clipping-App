@@ -1,4 +1,5 @@
-//! Audio più lento o più veloce con il tono di prima (WSOLA): l'uscita è
+//! Audio più lento o più veloce con il tono di prima. Più lento ci pensa
+//! [`Vocoder`]; più veloce si usa WSOLA: l'uscita è
 //! fatta di pezzi di 20 ms presi dal file al passo della velocità, ognuno
 //! spostato di poco dove combacia meglio con quello prima, e sfumati uno
 //! nell'altro. Codice nostro, così anteprima ed export suonano uguali su
@@ -6,20 +7,20 @@
 
 use std::collections::VecDeque;
 
+use crate::vocoder::Vocoder;
+
 /// Passo d'uscita e lunghezza della sfumatura, in frame (20 ms a 48 kHz).
 const HOP: usize = 960;
-/// Quanto può spostarsi un pezzo per combaciare: al massimo 15 ms, meno
-/// quando si rallenta, dove lo spostamento si sente moltiplicato. Sotto i
-/// 6 ms le note basse non troverebbero il loro periodo.
-const SEARCH: f64 = 720.0;
-const SEARCH_MIN: f64 = 288.0;
+/// Quanto può spostarsi un pezzo per combaciare (15 ms).
+const SEARCH: usize = 720;
 /// La prima ricerca lavora su un campione ogni tanti (8 kHz bastano).
 const DECIM: usize = 6;
 
 /// Un tratto di audio stereo interlacciato letto in fila dal suo inizio.
 pub struct Stretch {
     speed: f64,
-    search: usize,
+    /// Sotto 1x i pezzi ripetuti gracchiano: fa tutto lui.
+    slow: Option<Vocoder>,
     /// Ingresso ancora utile; `inp_at` è il frame del suo primo campione,
     /// contato dall'inizio del tratto.
     inp: Vec<f32>,
@@ -33,9 +34,10 @@ pub struct Stretch {
 
 impl Stretch {
     pub fn new(speed: f32) -> Stretch {
+        let speed = f64::from(speed);
         Stretch {
-            speed: f64::from(speed),
-            search: (SEARCH * f64::from(speed)).clamp(SEARCH_MIN, SEARCH) as usize,
+            speed,
+            slow: (speed < 1.0).then(|| Vocoder::new(speed)),
             inp: Vec::new(),
             inp_at: 0,
             k: 0,
@@ -47,6 +49,9 @@ impl Stretch {
     /// I prossimi `n` frame d'uscita. `read(n)` dà i prossimi `n` frame del
     /// file, sempre in fila (silenzio dopo la fine).
     pub fn take(&mut self, n: usize, mut read: impl FnMut(usize) -> Vec<f32>) -> Vec<f32> {
+        if let Some(v) = &mut self.slow {
+            return v.take(n, read);
+        }
         while self.out.len() < n * 2 {
             self.step(&mut read);
         }
@@ -61,11 +66,7 @@ impl Stretch {
         let (lo, hi, target) = if self.k == 0 {
             (0, 0, 0)
         } else {
-            (
-                target.saturating_sub(self.search),
-                target + self.search,
-                target,
-            )
+            (target.saturating_sub(SEARCH), target + SEARCH, target)
         };
         self.load(lo, hi + 2 * HOP, read);
         let pos = if self.k == 0 {
@@ -242,6 +243,37 @@ mod tests {
                 (first as i64 - want).abs() < 1_500,
                 "{speed}x: {first} vs {want}"
             );
+        }
+    }
+
+    /// Rallentando un rumore il volume resta fermo: i pezzi ripetuti lo
+    /// facevano tremare a 50 Hz, e le voci gracchiavano.
+    #[test]
+    fn slow_noise_does_not_flutter() {
+        for speed in [0.25, 0.5, 0.75] {
+            let mut x = 1u32;
+            let mut read = |n: usize| {
+                (0..n * 2)
+                    .map(|_| {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (x >> 8) as f32 / (1 << 24) as f32 - 0.5
+                    })
+                    .collect()
+            };
+            let out = Stretch::new(speed).take(2 * RATE, &mut read);
+            // Volume ogni 2,5 ms, e quanto ne varia a 50 Hz.
+            let vol: Vec<f32> = out[RATE / 5..]
+                .chunks_exact(240)
+                .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / 240.0).sqrt())
+                .collect();
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, v) in vol.iter().enumerate() {
+                let a = i as f32 * 0.0025 * 50.0 * std::f32::consts::TAU;
+                re += v * a.cos();
+                im += v * a.sin();
+            }
+            let flutter = re.hypot(im) / vol.iter().sum::<f32>();
+            assert!(flutter < 0.015, "{speed}x: {flutter}");
         }
     }
 

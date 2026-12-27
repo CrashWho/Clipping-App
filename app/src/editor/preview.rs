@@ -640,10 +640,15 @@ fn worker(
                     let jump = if src.last == i64::MIN {
                         !primed
                     } else {
-                        want < src.last - half || want > src.last + 1_000_000
+                        // Un secondo di timeline: a 4x sono quattro del file.
+                        let far = (1e6 * f64::from(it.speed.max(1.0))) as i64;
+                        want < src.last - half || want > src.last + far
                     };
                     if jump {
                         let _ = r.seek(want);
+                    } else {
+                        // Accelerato: i frame in mezzo non si vedono.
+                        r.skip_to(want);
                     }
                     // Avanti fino al frame che copre `want`.
                     let mut got = None;
