@@ -17,6 +17,7 @@ use super::ring::{dial, mark};
 use super::settings::Settings;
 use super::{Ui, theme};
 use crate::bridge::{BufferStatus, TrayCmd};
+use crate::library::InUse;
 use crate::ui_logic::buffer_lines;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +44,13 @@ pub struct Root {
     /// Clip eliminate ma ancora annullabili: nascoste, nel Cestino allo scadere.
     pub(super) pending_delete: Vec<(u64, Vec<i64>)>,
     /// Per mandare al Cestino le clip in attesa se la finestra si chiude.
-    lib_tx: std::sync::mpsc::Sender<crate::library::Job>,
+    library: std::sync::Arc<crate::library::LibraryService>,
     /// Clip selezionata (clic sulla card).
     pub(super) selected: Option<i64>,
-    /// Gioco scelto con le pillole nella pagina Libreria.
-    pub(super) lib_game: Option<String>,
+    /// Filtro scelto con le pillole nella pagina Libreria.
+    pub(super) lib_filter: Filter,
+    /// Motivo per cui la pulizia è ferma, già detto.
+    pub(super) cleanup_problem: Option<String>,
     pub(super) menu: Option<OpenMenu>,
     pub(super) rename: Option<Renaming>,
     pub(super) rename_sub: Option<Subscription>,
@@ -115,9 +118,10 @@ impl Root {
             notices: Vec::new(),
             notice_seq: 0,
             pending_delete: Vec::new(),
-            lib_tx: cx.global::<Ui>().library.sender(),
+            library: cx.global::<Ui>().library.clone(),
             selected: None,
-            lib_game: None,
+            lib_filter: Filter::All,
+            cleanup_problem: None,
             menu: None,
             rename: None,
             rename_sub: None,
@@ -136,15 +140,20 @@ impl Root {
             player: None,
             editor: None,
             export_hidden: false,
-            settings: Settings::load(cx.global::<Ui>().bridge.clone()),
+            settings: Settings::load(
+                cx.global::<Ui>().bridge.clone(),
+                cx.global::<Ui>().library.cleanup().limit,
+            ),
             projects: Default::default(),
             thumbs: ThumbCache::new(cx),
             focus,
             _subs: subs,
         };
-        if let Some(w) = warning {
+        let note = cx.global::<Ui>().library.take_note();
+        for w in warning.into_iter().chain(note) {
             root.show_error(w, cx);
         }
+        root.check_cleanup(cx);
         #[cfg(target_os = "linux")]
         root.watch_matugen(cx);
         root
@@ -182,6 +191,9 @@ impl Root {
 
     pub fn set_buffer(&mut self, st: BufferStatus, cx: &mut Context<Self>) {
         if self.buffer != st {
+            if self.buffer.disk != st.disk {
+                self.disk_notice(st.disk.clone(), cx);
+            }
             self.buffer = st;
             cx.notify();
         }
@@ -190,10 +202,7 @@ impl Root {
     pub(super) fn filter(&self) -> Filter {
         match &self.page {
             Page::Uploaded => Filter::Uploaded,
-            Page::Library => match &self.lib_game {
-                Some(g) => Filter::Game(g.clone()),
-                None => Filter::All,
-            },
+            Page::Library => self.lib_filter.clone(),
             _ => Filter::All,
         }
     }
@@ -204,6 +213,7 @@ impl Root {
 
     pub(super) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.settings.space.reload();
         self.multi.clear();
         self.sort_open = false;
         cx.notify();
@@ -699,9 +709,13 @@ impl Drop for Root {
         self.save_editor();
         for (_, ids) in self.pending_delete.drain(..) {
             for id in ids {
-                let _ = self.lib_tx.send(crate::library::Job::Delete(id));
+                self.library.send(crate::library::Job::Delete(id));
             }
         }
+        if let Some(gb) = self.settings.new_limit(&self.library) {
+            self.library.send(crate::library::Job::SetLimit(gb));
+        }
+        self.library.set_in_use(Default::default());
     }
 }
 
@@ -713,6 +727,10 @@ impl Focusable for Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.library.set_in_use(InUse {
+            editor: self.editor.is_some(),
+            clip: self.player.as_ref().map(|p| p.id),
+        });
         let top = self.top_bar(window, cx);
         let content = self.content(window, cx);
         let menu = self.render_menu(cx);
@@ -722,6 +740,8 @@ impl Render for Root {
         let proj_overlay = self.render_projects_overlay(cx);
         let notice = self.render_notice(cx);
         let sel_bar = self.render_selection_bar(cx);
+        let exp_bar = self.render_expiring_bar(cx);
+        let space_dlg = self.render_space_dialog(cx);
         div()
             .key_context("Library")
             .image_cache(self.thumbs.clone())
@@ -730,6 +750,7 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_delete_key))
             .on_action(cx.listener(Self::on_upload_key))
             .on_action(cx.listener(Self::on_props_key))
+            .on_action(cx.listener(Self::on_favorite_key))
             .on_action(cx.listener(Self::on_confirm_upload))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_dismiss))
@@ -770,6 +791,8 @@ impl Render for Root {
             .children(export_dlg)
             .children(proj_overlay)
             .children(sel_bar)
+            .children(exp_bar)
+            .children(space_dlg)
             .children(notice)
     }
 }

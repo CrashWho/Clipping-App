@@ -102,6 +102,8 @@ mod win {
     // Entra scendendo di pochi pixel mentre compare, poi svanisce sul posto.
     const FADE_IN: f32 = 0.18;
     const HOLD: f32 = 1.8;
+    /// Avvisi da leggere (scadenze, disco): più a lungo.
+    const HOLD_LONG: f32 = 4.5;
     const FADE_OUT: f32 = 0.22;
     const RISE: f32 = 6.0;
 
@@ -119,6 +121,10 @@ mod win {
     pub enum Kind {
         Saved,
         Error,
+        /// Notizia (clip in scadenza).
+        Info,
+        /// Avviso da leggere (disco quasi pieno).
+        Warning,
     }
 
     fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
@@ -386,14 +392,18 @@ mod win {
                 return;
             };
             let t = s.start.elapsed().as_secs_f32();
+            let hold = match s.kind {
+                Kind::Saved | Kind::Error => HOLD,
+                Kind::Info | Kind::Warning => HOLD_LONG,
+            };
             // (avanzamento dell'entrata 0..1, opacità 0..1)
             let (enter, alpha) = if t < FADE_IN {
                 let e = 1.0 - (1.0 - t / FADE_IN).powi(3);
                 (e, e)
-            } else if t < FADE_IN + HOLD {
+            } else if t < FADE_IN + hold {
                 (1.0, 1.0)
-            } else if t < FADE_IN + HOLD + FADE_OUT {
-                let p = (t - FADE_IN - HOLD) / FADE_OUT;
+            } else if t < FADE_IN + hold + FADE_OUT {
+                let p = (t - FADE_IN - hold) / FADE_OUT;
                 (1.0, 1.0 - p * p)
             } else {
                 self.shown = None;
@@ -454,7 +464,8 @@ mod win {
                 // Il taglio: barretta arancio (rossa in errore) che si allunga.
                 let accent = match s.kind {
                     Kind::Saved => 0xff6b2c,
-                    Kind::Error => 0xff6470,
+                    Kind::Error | Kind::Warning => 0xff6470,
+                    Kind::Info => 0xf2ece4,
                 };
                 let x0 = 1.0 + PAD_L * k;
                 let half = CUT_H * k / 2.0 * enter.max(0.15);

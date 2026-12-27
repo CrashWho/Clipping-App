@@ -21,6 +21,9 @@ pub struct Clip {
     pub uploaded_url: Option<String>,
     /// Per tagli ed export dell'editor: quando è stata fatta la modifica.
     pub edited: Option<NaiveDateTime>,
+    pub favorite: bool,
+    /// In scadenza: la pulizia automatica la elimina da questo momento.
+    pub expires: Option<NaiveDateTime>,
 }
 
 impl Clip {
@@ -34,6 +37,9 @@ impl Clip {
 pub enum Filter {
     All,
     Uploaded,
+    Favorites,
+    /// Quelle che la pulizia automatica sta per eliminare.
+    Expiring,
     Game(String),
 }
 
@@ -186,6 +192,8 @@ pub fn query<'a>(clips: &'a [Clip], filter: &Filter, search: &str, sort: Sort) -
         .filter(|c| match filter {
             Filter::All => true,
             Filter::Uploaded => c.uploaded_url.is_some(),
+            Filter::Favorites => c.favorite,
+            Filter::Expiring => c.expires.is_some(),
             Filter::Game(g) => &c.game == g,
         })
         .filter(|c| {
@@ -269,6 +277,8 @@ pub(crate) fn sample(id: i64, game: &str, created: &str) -> Clip {
         bitrate_kbps: 20_000,
         audio_tracks: 1,
         uploaded_url: None,
+        favorite: false,
+        expires: None,
         edited: None,
     }
 }
@@ -398,6 +408,17 @@ mod tests {
             [3]
         );
         assert_eq!(ids(query(&all, &Filter::Uploaded, "", Sort::Newest)), [3]);
+        let mut all = all;
+        all[0].favorite = true;
+        all[1].expires = Some(all[1].created);
+        assert_eq!(
+            ids(query(&all, &Filter::Favorites, "", Sort::Newest)),
+            [all[0].id]
+        );
+        assert_eq!(
+            ids(query(&all, &Filter::Expiring, "", Sort::Newest)),
+            [all[1].id]
+        );
         assert_eq!(
             ids(query(&all, &Filter::All, "2026-11-30", Sort::Newest)),
             [2]

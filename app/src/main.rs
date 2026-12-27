@@ -13,6 +13,8 @@ mod autostart;
 mod bridge;
 #[cfg(windows)]
 mod crash;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+mod disk;
 #[cfg(any(windows, target_os = "linux"))]
 mod editor;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -155,7 +157,8 @@ mod app {
     use windows::core::{HSTRING, w};
 
     use crate::bridge::{Bridge, BufferStatus, TrayCmd, UiEvent, WM_TRAY_CMD};
-    use crate::engine::{Engine, SavedClip, default_save_root};
+    use crate::disk::{self, DiskGuard};
+    use crate::engine::{Engine, SavedClip, default_save_root, spool_dir};
     use crate::hotkey::{self, HOTKEY_ID, Hotkey};
     use crate::library::{Job, LibraryService};
     use crate::recover::Recovery;
@@ -189,6 +192,8 @@ mod app {
     struct SaveDone {
         game: String,
         result: Result<SavedClip>,
+        /// Spazio libero dopo il salvataggio.
+        free: Option<u64>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +215,7 @@ mod app {
         problem: Option<String>,
         /// Avviso audio già mostrato (vedi `EngineStatus::audio_note`).
         audio_note: Option<String>,
+        disk: DiskGuard,
         cfg: Config,
         /// Mappa dei nomi: default più quelli dell'utente (che vincono).
         names: BTreeMap<String, String>,
@@ -286,7 +292,7 @@ mod app {
         let library = match LibraryService::start(
             &app_data().join("library.db"),
             local_data().join("thumbs"),
-            move |ev| lib_bridge.to_ui(ev),
+            move |ev| lib_bridge.library_event(ev),
         ) {
             Ok(l) => Arc::new(l),
             Err(e) => {
@@ -301,7 +307,7 @@ mod app {
                     "Non riesco ad aprire l'indice della libreria: i titoli dati alle clip \
                      non verranno salvati. Dettagli nel log."
                         .into(),
-                    move |ev| lib_bridge.to_ui(ev),
+                    move |ev| lib_bridge.library_event(ev),
                 ))
             }
         };
@@ -348,7 +354,8 @@ mod app {
             log_msg(&format!("avvio fallito: {e:#}"));
             return;
         }
-        crate::ui::run(bridge, rx, library, uploads, root);
+        crate::ui::run(bridge, rx, library.clone(), uploads, root);
+        library.finish();
     }
 
     /// Uploader per un lavoro: indirizzo e token letti ora.
@@ -495,6 +502,7 @@ mod app {
                 recovery: Recovery::default(),
                 problem: None,
                 audio_note: None,
+                disk: DiskGuard::default(),
                 game_window: None,
                 skip_window: None,
                 game_away: false,
@@ -763,6 +771,21 @@ mod app {
 
         /// Rilegge il backend di cattura: se è cambiato (WGC → DXGI) lo
         /// annota nel log e aggiorna il tooltip.
+        /// Controllo dello spazio su disco, una volta al minuto mentre si registra.
+        fn check_disk(&mut self) {
+            let recording = self.engine.is_some() && self.game_window.is_some();
+            let (clips, spool) = self.disk_dirs();
+            if let Some((title, sub)) = self.disk.tick(recording, &self.cfg, clips, spool) {
+                log_msg(&title);
+                self.notice(Kind::Warning, &title, &sub);
+            }
+        }
+
+        /// Cartella delle clip e, se il buffer è su disco, la sua.
+        fn disk_dirs(&self) -> (PathBuf, Option<PathBuf>) {
+            (self.save_root(), self.cfg.buffer_on_disk.then(spool_dir))
+        }
+
         fn refresh_status(&mut self) {
             let Some(st) = self.engine.as_ref().map(|e| e.status()) else {
                 // Buffer fermo per un errore: si riprova ogni tanto.
@@ -980,12 +1003,14 @@ mod app {
                 }
             };
             let hwnd = self.hwnd.0 as isize;
+            let (clips, spool) = self.disk_dirs();
             // `save_clip` blocca fino a file scritto: mai sul thread dei messaggi.
             let spawned = thread::Builder::new()
                 .name("clipping-save-request".into())
                 .spawn(move || {
                     let result = engine.save_clip(&game);
-                    post(hwnd, WM_SAVED, SaveDone { game, result });
+                    let free = disk::measure(&clips, spool.as_deref());
+                    post(hwnd, WM_SAVED, SaveDone { game, result, free });
                 });
             if let Err(e) = spawned {
                 self.feedback(Kind::Error, "Clip non salvata", &e.into());
@@ -993,11 +1018,19 @@ mod app {
         }
 
         fn saved(&mut self, done: SaveDone) {
+            let low = self.disk.saved(done.free, done.result.is_ok(), &self.cfg);
             match done.result {
                 Ok(clip) => {
                     let secs = toast::clip_secs(clip.duration_us);
                     log_msg(&format!("clip salvata: {} ({secs} s)", clip.path.display()));
-                    let sub = toast::saved_subtitle(secs);
+                    // Una notifica sola: con poco spazio dice quello.
+                    let sub = match low {
+                        Some((title, _)) => {
+                            log_msg(&title);
+                            title
+                        }
+                        None => toast::saved_subtitle(secs),
+                    };
                     self.feedback_text(Kind::Saved, "Clip salvata", &sub);
                     self.last_saved = Some(Instant::now());
                     self.library.send(Job::Add(clip.path.clone()));
@@ -1005,7 +1038,13 @@ mod app {
                 }
                 Err(e) => {
                     log_msg(&format!("clip non salvata ({}): {e:#}", done.game));
-                    self.feedback(Kind::Error, "Clip non salvata", &e);
+                    if let Some((title, _)) = low {
+                        // Di solito è proprio il motivo.
+                        log_msg(&title);
+                        self.feedback_text(Kind::Error, "Clip non salvata", &title);
+                    } else {
+                        self.feedback(Kind::Error, "Clip non salvata", &e);
+                    }
                 }
             }
             if let Some(engine) = &self.engine {
@@ -1024,10 +1063,15 @@ mod app {
             if self.cfg.sound {
                 let wav = match kind {
                     Kind::Saved => sound::SAVED,
-                    Kind::Error => sound::ERROR,
+                    _ => sound::ERROR,
                 };
                 sound::play(wav, self.cfg.sound_volume);
             }
+            self.notice(kind, title, subtitle);
+        }
+
+        /// Solo la notifica, senza suono.
+        fn notice(&mut self, kind: Kind, title: &str, subtitle: &str) {
             if self.cfg.notify
                 && let Some(toast) = &mut self.toast
                 && let Err(e) = toast.show(kind, title, subtitle, self.cfg.monitor.as_deref())
@@ -1060,6 +1104,7 @@ mod app {
                 audio_note: engine_st.and_then(|s| s.audio_note),
                 no_hw_encoder: self.no_hw_encoder,
                 problem: self.problem.clone(),
+                disk: self.disk.current(),
             };
             self.bridge.to_ui(UiEvent::Buffer(st));
         }
@@ -1315,6 +1360,7 @@ mod app {
             }
             WM_TIMER if wp.0 == STATUS_TIMER_ID => {
                 with_app(App::refresh_status);
+                with_app(App::check_disk);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == BUFFER_TIMER_ID => {
@@ -1340,6 +1386,10 @@ mod app {
                             a.listed.clear();
                             a.ignored = None;
                         });
+                    }
+                    TrayCmd::Expiring(n) => {
+                        let (title, sub) = crate::ui_logic::expiring_text(n);
+                        with_app(|a| a.notice(Kind::Info, &title, &sub));
                     }
                     // SAFETY: nessuna precondizione.
                     TrayCmd::Quit => unsafe { PostQuitMessage(0) },

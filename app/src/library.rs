@@ -3,11 +3,13 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use clipping_core::cleanup::{self, GB, Used, is_protected, plan};
 use clipping_core::index::{ClipMeta, Index, dir_stamps, prune_thumbs, reconcile, thumb_path};
 use clipping_core::library::Clip;
 use clipping_core::project::{media_dir, project_path};
@@ -17,7 +19,7 @@ use crate::bridge::UiEvent;
 /// Larghezza delle miniature in pixel.
 pub const THUMB_WIDTH: u32 = 960;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Job {
     /// Riallinea con la cartella; saltato se le cartelle non sono cambiate
     /// (giro periodico).
@@ -29,6 +31,53 @@ pub enum Job {
     Delete(i64),
     /// Link Fireshare, o `None` se la clip non c'è più su Fireshare.
     SetUploaded(i64, Option<String>),
+    /// Mette o toglie la stella.
+    SetFavorite(Vec<i64>, bool),
+    /// Limite in GB della pulizia automatica; `None` = spenta.
+    SetCleanup(Option<u32>),
+    /// Cambia il limite solo se la pulizia è accesa: spostare lo slider non
+    /// deve mai riaccenderla.
+    SetLimit(u32),
+    /// Risponde quando i lavori mandati prima sono finiti.
+    Flush(Sender<()>),
+}
+
+/// Stato della pulizia automatica, per la finestra.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanupState {
+    /// Limite in GB; `None` = spenta.
+    pub limit: Option<u32>,
+    /// Perché è ferma.
+    pub problem: Option<String>,
+    /// Sopra il limite anche senza più niente da eliminare.
+    pub short: bool,
+}
+
+/// Clip aperte adesso nella finestra: la pulizia le aspetta.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InUse {
+    /// Editor aperto: può usare qualunque clip, non si elimina niente.
+    pub editor: bool,
+    pub clip: Option<i64>,
+}
+
+type UploadingFn = Box<dyn Fn() -> HashSet<i64> + Send>;
+
+/// Cosa la finestra sta usando, letto dal thread della libreria.
+#[derive(Default)]
+struct Shared {
+    snapshot: Mutex<Arc<Vec<Clip>>>,
+    cleanup: Mutex<CleanupState>,
+    in_use: Mutex<InUse>,
+    uploading: Mutex<Option<UploadingFn>>,
+    /// Il programma si chiude: la scansione in corso non legge altri file.
+    closing: AtomicBool,
+    /// Indice in memoria perché quello su disco non si apre.
+    volatile: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub type ProbeFn = Box<dyn FnMut(&Path) -> Option<ClipMeta> + Send>;
@@ -41,16 +90,24 @@ pub struct Parts {
     pub probe: ProbeFn,
     pub thumbnail: ThumbFn,
     pub trash: TrashFn,
+    /// Cancella per sempre (solo per la pulizia automatica).
+    pub remove: TrashFn,
+    /// Export in corso: per ora non si elimina niente.
+    pub exporting: Box<dyn Fn() -> bool + Send>,
     /// Attesa fra i tentativi di lettura di una clip appena salvata.
     pub retry_delay: Duration,
+    /// Attesa fra un cambiamento e il controllo della pulizia automatica.
+    pub tidy_delay: Duration,
 }
 
 pub struct LibraryService {
     tx: Sender<Job>,
-    snapshot: Arc<Mutex<Arc<Vec<Clip>>>>,
+    shared: Arc<Shared>,
     thumbs: PathBuf,
     /// Problema da mostrare all'apertura della finestra (indice non aperto).
     warning: Option<String>,
+    /// Indice rimesso a posto: da dire una volta, alla prima apertura.
+    note: Mutex<Option<String>>,
 }
 
 impl LibraryService {
@@ -62,10 +119,12 @@ impl LibraryService {
         notify: impl Fn(UiEvent) + Send + 'static,
     ) -> anyhow::Result<LibraryService> {
         let (index, note) = Index::open_or_repair(db)?;
-        if let Some(n) = note {
-            notify(UiEvent::Error(n));
+        if let Some(n) = &note {
+            crate::log_msg(&format!("libreria: {n}"));
         }
-        Ok(Self::with_parts(index, thumbs, real_parts(), notify))
+        let svc = Self::with_parts(index, thumbs, real_parts(), notify);
+        *lock(&svc.note) = note;
+        Ok(svc)
     }
 
     /// Come [`start`](Self::start) ma con l'indice in memoria, se quello su
@@ -78,6 +137,7 @@ impl LibraryService {
     ) -> LibraryService {
         let index = Index::open_in_memory().expect("sqlite in memoria");
         let mut svc = Self::with_parts(index, thumbs, real_parts(), notify);
+        svc.shared.volatile.store(true, Ordering::Relaxed);
         svc.warning = Some(warning);
         svc
     }
@@ -89,25 +149,17 @@ impl LibraryService {
         notify: impl Fn(UiEvent) + Send + 'static,
     ) -> LibraryService {
         let (tx, rx) = channel();
-        let snapshot = Arc::new(Mutex::new(Arc::new(index.list().unwrap_or_default())));
-        let worker = Worker {
-            index,
-            thumbs: thumbs.clone(),
-            parts,
-            snapshot: snapshot.clone(),
-            notify: Box::new(notify),
-            failed: HashSet::new(),
-            last_full: None,
-            force_next: false,
-        };
+        let worker = Worker::new(index, thumbs.clone(), parts, Box::new(notify));
+        let shared = worker.shared.clone();
         let _ = thread::Builder::new()
             .name("clipping-library".into())
             .spawn(move || worker.run(rx));
         LibraryService {
             tx,
-            snapshot,
+            shared,
             thumbs,
             warning: None,
+            note: Mutex::new(None),
         }
     }
 
@@ -122,7 +174,36 @@ impl LibraryService {
     }
 
     pub fn snapshot(&self) -> Arc<Vec<Clip>> {
-        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
+        lock(&self.shared.snapshot).clone()
+    }
+
+    /// Prima di uscire: aspetta (qualche secondo al massimo) che i lavori già
+    /// mandati siano nell'indice. Perdere una stella o il limite nuovo
+    /// farebbe eliminare clip da tenere.
+    pub fn finish(&self) {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.send(Job::Flush(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    pub fn cleanup(&self) -> CleanupState {
+        lock(&self.shared.cleanup).clone()
+    }
+
+    /// Clip o editor aperti nella finestra.
+    pub fn set_in_use(&self, what: InUse) {
+        *lock(&self.shared.in_use) = what;
+    }
+
+    /// Da dove si sa quali clip sono in coda o in caricamento.
+    pub fn set_uploading(&self, f: impl Fn() -> HashSet<i64> + Send + 'static) {
+        *lock(&self.shared.uploading) = Some(Box::new(f));
+    }
+
+    /// Avviso sull'indice rimesso a posto, una volta sola.
+    pub fn take_note(&self) -> Option<String> {
+        lock(&self.note).take()
     }
 
     pub fn warning(&self) -> Option<&str> {
@@ -132,6 +213,31 @@ impl LibraryService {
     pub fn thumbs_dir(&self) -> &Path {
         &self.thumbs
     }
+}
+
+/// Un giro di pulizia senza finestra (Linux, dove la libreria vive solo con
+/// la finestra aperta): riallinea l'indice, aggiorna le scadenze, elimina le
+/// scadute. Ritorna gli eventi da mostrare.
+#[cfg(target_os = "linux")]
+pub fn tidy_once(db: &Path, thumbs: PathBuf, root: &Path) -> anyhow::Result<Vec<UiEvent>> {
+    background_priority();
+    let (index, note) = Index::open_or_repair(db)?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut parts = real_parts();
+    reconcile(&index, root, &mut |p| (parts.probe)(p))?;
+    let mut worker = Worker::new(
+        index,
+        thumbs,
+        parts,
+        Box::new(move |ev| lock(&sink).push(ev)),
+    );
+    worker.root = Some(root.to_path_buf());
+    let (_tx, rx) = channel();
+    let done = worker.tidy(&rx).map(|_| ());
+    let mut out = std::mem::take(&mut *lock(&events));
+    out.extend(note.into_iter().chain(done.err()).map(UiEvent::Error));
+    Ok(out)
 }
 
 /// Operazioni reali: FFmpeg per durata e miniature, Cestino del sistema.
@@ -149,7 +255,14 @@ fn real_parts() -> Parts {
                 .is_ok()
         }),
         trash: Box::new(move_to_trash),
+        remove: Box::new(|p| {
+            std::fs::remove_file(p)
+                .inspect_err(|e| crate::log_msg(&format!("pulizia: {}: {e}", p.display())))
+                .is_ok()
+        }),
+        exporting: Box::new(crate::editor::export::busy),
         retry_delay: Duration::from_millis(300),
+        tidy_delay: Duration::from_secs(3),
     }
 }
 
@@ -182,7 +295,7 @@ struct Worker {
     index: Index,
     thumbs: PathBuf,
     parts: Parts,
-    snapshot: Arc<Mutex<Arc<Vec<Clip>>>>,
+    shared: Arc<Shared>,
     notify: Box<dyn Fn(UiEvent) + Send>,
     /// Clip la cui miniatura non si è potuta creare.
     failed: HashSet<PathBuf>,
@@ -190,6 +303,12 @@ struct Worker {
     last_full: Option<(DirStamps, Instant)>,
     /// Un `Refresh` arrivato durante una scansione: la prossima è completa.
     force_next: bool,
+    /// Cartella delle clip (dall'ultima scansione).
+    root: Option<PathBuf>,
+    /// Lavori arrivati durante la pulizia: passano prima loro.
+    stash: VecDeque<Job>,
+    /// Lavori fatti durante una scansione: la pulizia va riguardata.
+    touched: bool,
 }
 
 type DirStamps = Vec<(PathBuf, Option<SystemTime>)>;
@@ -198,41 +317,111 @@ type DirStamps = Vec<(PathBuf, Option<SystemTime>)>;
 /// ogni tanto (clip copiate a mano che crescono, file illeggibili da
 /// ritentare).
 const FULL_SCAN_EVERY: Duration = Duration::from_secs(30);
+/// Ogni quanto si guardano le scadenze se non cambia niente.
+const TIDY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Una clip scaduta era in uso: si riprova dopo un po'.
+const TIDY_RETRY: Duration = Duration::from_secs(60);
+/// Chiave in `meta`: giorno dell'ultima notifica "in scadenza".
+const NOTICE_KEY: &str = "expire_notice";
+/// Chiave in `meta`: ora dell'ultimo controllo (vedi `cleanup::after_gap`).
+const CLOCK_KEY: &str = "cleanup_clock";
 
 impl Worker {
+    fn new(
+        index: Index,
+        thumbs: PathBuf,
+        parts: Parts,
+        notify: Box<dyn Fn(UiEvent) + Send>,
+    ) -> Worker {
+        let shared = Shared {
+            snapshot: Mutex::new(Arc::new(index.list().unwrap_or_default())),
+            cleanup: Mutex::new(CleanupState {
+                limit: index.cleanup().unwrap_or_default(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Worker {
+            index,
+            thumbs,
+            parts,
+            shared: Arc::new(shared),
+            notify,
+            failed: HashSet::new(),
+            last_full: None,
+            force_next: false,
+            root: None,
+            stash: VecDeque::new(),
+            touched: false,
+        }
+    }
+
     fn run(mut self, rx: Receiver<Job>) {
         background_priority();
         // Scansioni arrivate mentre se ne faceva già una.
         let mut later: VecDeque<PathBuf> = VecDeque::new();
+        let mut tidy_at = Instant::now() + self.parts.tidy_delay;
         loop {
-            let job = match later.pop_front() {
-                Some(root) => Job::Rescan(root),
-                None => match rx.recv() {
+            let job = if let Some(job) = self.stash.pop_front() {
+                job
+            } else if let Some(root) = later.pop_front() {
+                Job::Rescan(root)
+            } else {
+                match rx.recv_timeout(tidy_at.saturating_duration_since(Instant::now())) {
                     Ok(job) => job,
-                    Err(_) => break,
-                },
+                    Err(RecvTimeoutError::Timeout) => {
+                        let next = self.tidy(&rx).unwrap_or_else(|msg| {
+                            (self.notify)(UiEvent::Error(msg));
+                            TIDY_EVERY
+                        });
+                        self.publish_if_changed();
+                        tidy_at = Instant::now() + next;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             };
             if matches!(job, Job::Refresh(_)) {
                 self.last_full = None;
             }
-            match job {
-                Job::Rescan(root) | Job::Refresh(root) => match self.rescan(&root, &rx, &mut later)
-                {
-                    Ok(None) => {}
-                    Ok(Some(0)) => self.publish_if_changed(),
-                    Ok(Some(_)) => self.publish(),
-                    Err(msg) => {
-                        (self.notify)(UiEvent::Error(msg));
-                        self.publish();
+            let soon = Instant::now() + self.parts.tidy_delay;
+            let changed = match job {
+                Job::Rescan(root) | Job::Refresh(root) => {
+                    let new_root = self.root.as_ref() != Some(&root);
+                    self.root = Some(root.clone());
+                    let changed = match self.rescan(&root, &rx, &mut later) {
+                        Ok(None) => false,
+                        Ok(Some(0)) => self.publish_if_changed(),
+                        Ok(Some(_)) => {
+                            self.publish();
+                            true
+                        }
+                        Err(msg) => {
+                            (self.notify)(UiEvent::Error(msg));
+                            self.publish();
+                            false
+                        }
+                    };
+                    changed || new_root
+                }
+                job => {
+                    if matches!(job, Job::SetCleanup(_) | Job::SetLimit(_)) {
+                        // L'utente sta guardando: le scadenze si vedono subito.
+                        tidy_at = Instant::now();
                     }
-                },
-                job => self.quick(job),
+                    self.quick(job);
+                    true
+                }
+            };
+            if changed | std::mem::take(&mut self.touched) {
+                tidy_at = tidy_at.min(soon);
             }
         }
     }
 
     /// Lavoro breve (nuova clip, titolo, elimina): eseguito e pubblicato subito.
     fn quick(&mut self, job: Job) {
+        self.touched = true;
         if let Err(msg) = self.handle(job) {
             (self.notify)(UiEvent::Error(msg));
         }
@@ -260,7 +449,15 @@ impl Worker {
             return Ok(None);
         }
         let probe = &mut self.parts.probe;
-        reconcile(&self.index, root, &mut |p| probe(p)).map_err(db_err)?;
+        let closing = &self.shared.closing;
+        reconcile(&self.index, root, &mut |p| {
+            // Le clip non lette si ritentano alla prossima apertura.
+            if closing.load(Ordering::Relaxed) {
+                return None;
+            }
+            probe(p)
+        })
+        .map_err(db_err)?;
         // Solo a scansione riuscita: se fallisce, la prossima riprova.
         self.last_full = Some((stamps, Instant::now()));
         self.publish_if_changed();
@@ -284,6 +481,9 @@ impl Worker {
                 }
             }
             let thumb = thumb_path(&self.thumbs, &clip.path);
+            if self.shared.closing.load(Ordering::Relaxed) {
+                break;
+            }
             // Una miniatura fallita non si ritenta a ogni scansione (la
             // finestra ne fa una ogni 2 s): solo quando la clip cambia.
             if !thumb.exists() && clip.path.exists() && !self.failed.contains(&clip.path) {
@@ -303,25 +503,150 @@ impl Worker {
     }
 
     /// Pubblica solo se le clip sono cambiate (scansioni periodiche silenziose).
-    fn publish_if_changed(&self) {
+    /// Vero se sono cambiate.
+    fn publish_if_changed(&self) -> bool {
         let list = self.index.list().unwrap_or_default();
-        let same = self.snapshot.lock().map(|s| **s == list).unwrap_or(false);
+        let same = **lock(&self.shared.snapshot) == list;
         if !same {
             self.publish();
         }
+        !same
     }
 
     fn publish(&self) {
         let list = self.index.list().unwrap_or_default();
-        if let Ok(mut s) = self.snapshot.lock() {
-            *s = Arc::new(list);
+        *lock(&self.shared.snapshot) = Arc::new(list);
+        (self.notify)(UiEvent::LibraryChanged);
+    }
+
+    /// Pulizia automatica: aggiorna le scadenze ed elimina le clip scadute.
+    /// Nel dubbio (progetto illeggibile, disco assente, clip in uso) non
+    /// elimina. Ritorna fra quanto riguardare.
+    fn tidy(&mut self, rx: &Receiver<Job>) -> Result<Duration, String> {
+        let mut st = CleanupState {
+            limit: self.index.cleanup().map_err(db_err)?,
+            ..Default::default()
+        };
+        let (Some(gb), Some(root)) = (st.limit, self.root.clone()) else {
+            self.set_cleanup_state(st);
+            return Ok(TIDY_EVERY);
+        };
+        let now = chrono::Local::now().naive_local();
+        let last = self.index.meta(CLOCK_KEY).map_err(db_err)?;
+        let last = last.and_then(|t| t.parse().ok());
+        self.index
+            .set_meta(CLOCK_KEY, Some(&format!("{now:?}")))
+            .map_err(db_err)?;
+        let all = self.index.list().map_err(db_err)?;
+        // File cancellati a mano e non ancora tolti dall'indice, o lo stesso
+        // file con due percorsi: contarli farebbe eliminare clip di troppo.
+        let (mut clips, dropped) = cleanup::distinct(all.clone());
+        cleanup::after_gap(&mut clips, last, now);
+        let limit = u64::from(gb) * GB;
+        let total: u64 = clips.iter().map(|c| c.size_bytes).sum();
+        if total <= limit && clips.iter().all(|c| c.expires.is_none()) {
+            self.set_cleanup_state(st);
+            return Ok(TIDY_EVERY);
         }
+        // Prima di leggere i progetti: un editor chiuso subito dopo può averne
+        // salvato uno che qui non si vede.
+        let editing = lock(&self.shared.in_use).editor || (self.parts.exporting)();
+        let used = match Used::read(&all, &root) {
+            Ok(u) => u,
+            Err(why) => {
+                st.problem = Some(why.to_string());
+                self.set_cleanup_state(st);
+                return Ok(TIDY_EVERY);
+            }
+        };
+        let plan = plan(&clips, &used, limit, now);
+        self.index
+            .set_expires(&dropped, None)
+            .and_then(|()| self.index.set_expires(&plan.cancel, None))
+            .and_then(|()| {
+                self.index
+                    .set_expires(&plan.expire, Some(cleanup::expiry(now)))
+            })
+            .map_err(db_err)?;
+        st.short = plan.short;
+        self.set_cleanup_state(st);
+        if !plan.expire.is_empty() {
+            // Una notifica al giorno, non a ogni clip salvata.
+            let today = now.date().to_string();
+            if self.index.meta(NOTICE_KEY).map_err(db_err)?.as_ref() != Some(&today) {
+                self.index
+                    .set_meta(NOTICE_KEY, Some(&today))
+                    .map_err(db_err)?;
+                (self.notify)(UiEvent::Expiring(plan.expire.len()));
+            }
+        }
+        for id in plan.due {
+            if editing || self.in_use(id) {
+                return Ok(TIDY_RETRY);
+            }
+            // Una stella o un titolo appena messi sono ancora in coda: prima
+            // si applicano, poi si ricontrolla tutto. (Dopo `in_use`: un
+            // upload finito mette il link in coda e poi libera la clip.)
+            if let Ok(job) = rx.try_recv() {
+                self.stash.push_back(job);
+                return Ok(self.parts.tidy_delay);
+            }
+            let Some(clip) = self.index.get(id).map_err(db_err)? else {
+                continue;
+            };
+            if clip.expires.is_none_or(|t| t > now)
+                || is_protected(&clip, &used)
+                || !matches!(project_path(&clip.path).try_exists(), Ok(false))
+            {
+                continue;
+            }
+            // File aperto da un altro programma: resta, si riprova più tardi.
+            if !(self.parts.remove)(&clip.path) {
+                continue;
+            }
+            crate::log_msg(&format!(
+                "pulizia: eliminata {} (registrata il {})",
+                clip.path.display(),
+                clip.created.format("%Y-%m-%d %H:%M")
+            ));
+            self.index.remove(id).map_err(db_err)?;
+            let _ = std::fs::remove_file(thumb_path(&self.thumbs, &clip.path));
+        }
+        Ok(TIDY_EVERY)
+    }
+
+    /// La clip è aperta, in caricamento, o potrebbe servire a editor o export.
+    fn in_use(&self, id: i64) -> bool {
+        let open = *lock(&self.shared.in_use);
+        open.editor
+            || open.clip == Some(id)
+            || (self.parts.exporting)()
+            || lock(&self.shared.uploading)
+                .as_ref()
+                .is_some_and(|f| f().contains(&id))
+    }
+
+    fn set_cleanup_state(&self, st: CleanupState) {
+        let mut cur = lock(&self.shared.cleanup);
+        if *cur == st {
+            return;
+        }
+        if let Some(why) = &st.problem
+            && cur.problem != st.problem
+        {
+            crate::log_msg(why);
+        }
+        *cur = st;
+        drop(cur);
         (self.notify)(UiEvent::LibraryChanged);
     }
 
     fn handle(&mut self, job: Job) -> Result<(), String> {
         match job {
             Job::Rescan(_) | Job::Refresh(_) => {}
+            Job::Flush(done) => {
+                let _ = done.send(());
+            }
             Job::Add(path) => {
                 self.failed.remove(&path);
                 let game = path
@@ -353,14 +678,39 @@ impl Worker {
                     .set_uploaded(id, url.as_deref())
                     .map_err(db_err)?;
             }
+            Job::SetFavorite(ids, on) => {
+                self.index.set_favorite(&ids, on).map_err(db_err)?;
+            }
+            Job::SetCleanup(gb) => {
+                if gb.is_some() && self.shared.volatile.load(Ordering::Relaxed) {
+                    // Qui le preferite non ci sono: eliminerebbe anche quelle.
+                    return Err(
+                        "La pulizia automatica non si accende: l'indice della libreria non si \
+                         è aperto. Riavvia Clipping."
+                            .into(),
+                    );
+                }
+                self.index.set_cleanup(gb).map_err(db_err)?;
+                self.set_cleanup_state(CleanupState {
+                    limit: gb,
+                    ..Default::default()
+                });
+            }
+            Job::SetLimit(gb) => {
+                if self.index.cleanup().map_err(db_err)?.is_some() {
+                    self.index.set_cleanup(Some(gb)).map_err(db_err)?;
+                    lock(&self.shared.cleanup).limit = Some(gb);
+                }
+            }
             Job::SetTitle(id, title) => {
                 let title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
                 self.index.set_title(id, title).map_err(db_err)?;
             }
             Job::Delete(id) => {
-                let Some(path) = self.index.path_of(id).map_err(db_err)? else {
+                let Some(clip) = self.index.get(id).map_err(db_err)? else {
                     return Ok(());
                 };
+                let path = clip.path.clone();
                 if path.exists() && !(self.parts.trash)(&path) {
                     return Err(
                         "Non ho spostato la clip nel Cestino: è aperta in un altro programma, \
@@ -368,7 +718,8 @@ impl Worker {
                             .into(),
                     );
                 }
-                self.index.remove(id).map_err(db_err)?;
+                // Rimessa a posto dal Cestino, ritrova stella e titolo.
+                self.index.forget(&clip).map_err(db_err)?;
                 let _ = std::fs::remove_file(thumb_path(&self.thumbs, &path));
                 // Il progetto senza la sua clip non si apre più: va con lei.
                 for p in [project_path(&path), media_dir(&path)] {
@@ -524,7 +875,10 @@ mod tests {
             }),
             thumbnail: Box::new(|_, out| std::fs::write(out, b"jpg").is_ok()),
             trash: Box::new(move |p| trash_ok && std::fs::remove_file(p).is_ok()),
+            remove: Box::new(|p| std::fs::remove_file(p).is_ok()),
+            exporting: Box::new(|| false),
             retry_delay: Duration::from_millis(1),
+            tidy_delay: Duration::from_millis(50),
         }
     }
 
@@ -773,5 +1127,296 @@ mod tests {
         svc.send(Job::Add(root.join("G").join("x.mp4")));
         assert!(matches!(wait(&rx), UiEvent::Error(_)));
         assert!(svc.snapshot().is_empty());
+    }
+
+    // --- pulizia automatica ---
+
+    use clipping_core::project::Project;
+
+    /// Worker senza thread: si chiama `tidy` a mano. Le clip pesano 60 GB
+    /// ciascuna (solo nell'indice) e il limite è 100 GB: con tre clip la più
+    /// vecchia è di troppo... e la seconda anche.
+    struct Tidy {
+        w: Worker,
+        root: PathBuf,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+        ids: Vec<i64>,
+        paths: Vec<PathBuf>,
+        tx: Sender<Job>,
+        rx: Receiver<Job>,
+    }
+
+    impl Tidy {
+        fn new(name: &str, n: u32) -> Tidy {
+            let base = tmpdir(name);
+            std::fs::create_dir_all(base.join("thumbs")).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let mut w = Worker::new(
+                Index::open_in_memory().unwrap(),
+                base.join("thumbs"),
+                fake_parts(true),
+                Box::new(move |e| sink.lock().unwrap().push(e)),
+            );
+            let root = base.join("clip");
+            w.root = Some(root.clone());
+            w.index.set_cleanup(Some(100)).unwrap();
+            let (tx, rx) = channel();
+            let mut t = Tidy {
+                w,
+                root,
+                events,
+                ids: vec![],
+                paths: vec![],
+                tx,
+                rx,
+            };
+            for i in 0..n {
+                let p = put(&base, "R6", &format!("R6_2026-12-02_10-00-0{i}.mp4"));
+                std::fs::write(thumb_path(&t.w.thumbs, &p), b"jpg").unwrap();
+                let meta = ClipMeta {
+                    size_bytes: 60 * GB,
+                    ..Default::default()
+                };
+                t.ids.push(t.w.index.upsert(&meta, &p, "R6").unwrap());
+                t.paths.push(p);
+            }
+            t
+        }
+
+        fn run(&mut self) -> Duration {
+            self.w.tidy(&self.rx).unwrap()
+        }
+
+        /// Come se i 7 giorni fossero passati.
+        fn expire_all(&mut self) {
+            let past = chrono::Local::now().naive_local() - chrono::Duration::hours(1);
+            for c in self.w.index.list().unwrap() {
+                if c.expires.is_some() {
+                    self.w.index.set_expires(&[c.id], Some(past)).unwrap();
+                }
+            }
+        }
+
+        fn expiring(&self) -> Vec<i64> {
+            let mut v: Vec<i64> = self
+                .w
+                .index
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|c| c.expires.is_some())
+                .map(|c| c.id)
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn state(&self) -> CleanupState {
+            lock(&self.w.shared.cleanup).clone()
+        }
+    }
+
+    #[test]
+    fn tidy_warns_then_deletes_after_seven_days() {
+        let mut t = Tidy::new("tidy", 3);
+        t.run();
+        assert_eq!(t.expiring(), t.ids[..2]);
+        assert!(t.paths.iter().all(|p| p.exists()));
+        assert!(t.events.lock().unwrap().contains(&UiEvent::Expiring(2)));
+        // Secondo giro: niente di nuovo, nessun'altra notifica.
+        t.events.lock().unwrap().clear();
+        t.run();
+        assert!(t.events.lock().unwrap().is_empty());
+        t.expire_all();
+        assert_eq!(t.run(), TIDY_EVERY);
+        assert!(!t.paths[0].exists() && !t.paths[1].exists() && t.paths[2].exists());
+        assert!(!thumb_path(&t.w.thumbs, &t.paths[0]).exists());
+        assert!(thumb_path(&t.w.thumbs, &t.paths[2]).exists());
+        assert_eq!(t.w.index.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tidy_off_or_under_the_limit_does_nothing() {
+        let mut t = Tidy::new("tidy-off", 3);
+        t.w.index.set_cleanup(None).unwrap();
+        t.run();
+        assert!(t.expiring().is_empty());
+        t.w.index.set_cleanup(Some(100)).unwrap();
+        t.run();
+        t.expire_all();
+        // Limite alzato prima dell'eliminazione: scadenze annullate.
+        t.w.index.set_cleanup(Some(200)).unwrap();
+        t.run();
+        assert!(t.expiring().is_empty() && t.paths.iter().all(|p| p.exists()));
+    }
+
+    #[test]
+    fn tidy_spares_clips_in_use() {
+        let mut t = Tidy::new("tidy-use", 3);
+        t.run();
+        t.expire_all();
+        let shared = t.w.shared.clone();
+        let spared = |t: &mut Tidy| {
+            assert_eq!(t.run(), TIDY_RETRY);
+            assert!(t.paths[0].exists());
+        };
+        lock(&shared.in_use).clip = Some(t.ids[0]);
+        spared(&mut t);
+        *lock(&shared.in_use) = InUse {
+            editor: true,
+            clip: None,
+        };
+        spared(&mut t);
+        *lock(&shared.in_use) = InUse::default();
+        let id = t.ids[0];
+        *lock(&shared.uploading) = Some(Box::new(move || [id].into()));
+        spared(&mut t);
+        *lock(&shared.uploading) = None;
+        t.w.parts.exporting = Box::new(|| true);
+        spared(&mut t);
+        t.w.parts.exporting = Box::new(|| false);
+        t.run();
+        assert!(!t.paths[0].exists());
+    }
+
+    #[test]
+    fn a_star_still_in_the_queue_saves_the_clip() {
+        let mut t = Tidy::new("tidy-star", 3);
+        t.run();
+        t.expire_all();
+        t.tx.send(Job::SetFavorite(vec![t.ids[0]], true)).unwrap();
+        t.run();
+        assert!(t.paths.iter().all(|p| p.exists()));
+        let job = t.w.stash.pop_front().unwrap();
+        t.w.handle(job).unwrap();
+        t.run();
+        assert!(t.paths[0].exists(), "la preferita resta");
+        assert!(!t.paths[1].exists());
+    }
+
+    #[test]
+    fn tidy_stops_on_unreadable_project_or_missing_disk() {
+        let mut t = Tidy::new("tidy-stop", 3);
+        t.run();
+        t.expire_all();
+        let bad = t.root.join("Progetti/R6/altro.clipproj");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"{").unwrap();
+        t.run();
+        assert!(t.state().problem.unwrap().contains("altro.clipproj"));
+        assert!(t.paths.iter().all(|p| p.exists()));
+        std::fs::remove_file(&bad).unwrap();
+        // Una clip su un disco scollegato: anche i progetti di là non si leggono.
+        let away = PathBuf::from("/disco-scollegato/R6/R6_2026-12-01_10-00-00.mp4");
+        t.w.index.upsert(&ClipMeta::default(), &away, "R6").unwrap();
+        t.run();
+        assert!(t.state().problem.unwrap().contains("disco-scollegato"));
+        assert!(t.paths.iter().all(|p| p.exists()));
+    }
+
+    #[test]
+    fn tidy_respects_projects_made_in_the_meantime() {
+        let mut t = Tidy::new("tidy-proj", 3);
+        t.run();
+        t.expire_all();
+        // Un progetto della clip più nuova che usa anche la più vecchia.
+        let mut p = Project::from_clip(&t.paths[2], 1920, 1080, 60, 1_000_000, 1);
+        p.add_media_file(&t.paths[0]);
+        let out = project_path(&t.paths[2]);
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        p.save(&out).unwrap();
+        t.run();
+        assert!(t.paths[0].exists() && t.paths[2].exists());
+        assert!(!t.paths[1].exists());
+        assert!(t.state().short, "le protette pesano 120 GB su 100");
+    }
+
+    #[test]
+    fn files_already_gone_do_not_count() {
+        let mut t = Tidy::new("tidy-gone", 2);
+        // Cancellata da Esplora file, l'indice non lo sa ancora: 60 GB su 100.
+        std::fs::remove_file(&t.paths[0]).unwrap();
+        t.run();
+        assert!(t.expiring().is_empty());
+    }
+
+    #[test]
+    fn a_locked_file_stays() {
+        let mut t = Tidy::new("tidy-lock", 3);
+        t.run();
+        t.expire_all();
+        t.w.parts.remove = Box::new(|_| false);
+        t.run();
+        assert!(t.paths.iter().all(|p| p.exists()));
+        assert_eq!(t.w.index.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_wrong_clock_does_not_skip_the_warning() {
+        let mut t = Tidy::new("tidy-clock", 3);
+        t.run();
+        t.expire_all();
+        // Ultimo controllo nel 2015: le scadenze erano di quell'orologio.
+        let old = "2015-01-01T00:00:00";
+        t.w.index.set_meta(CLOCK_KEY, Some(old)).unwrap();
+        t.run();
+        assert!(t.paths.iter().all(|p| p.exists()));
+        let now = chrono::Local::now().naive_local();
+        let left = t.w.index.get(t.ids[0]).unwrap().unwrap().expires.unwrap() - now;
+        assert!(left.num_days() >= 6, "{left}");
+        t.expire_all();
+        t.run();
+        assert!(!t.paths[0].exists());
+    }
+
+    #[test]
+    fn finish_waits_for_queued_jobs() {
+        let (svc, _rx, root) = service("finish", true);
+        let db = root.join("clip");
+        put(&root, "R6", "R6_2026-12-02_10-00-00.mp4");
+        svc.send(Job::Refresh(db));
+        svc.send(Job::SetCleanup(Some(70)));
+        svc.finish();
+        assert_eq!(svc.cleanup().limit, Some(70));
+        svc.shared.volatile.store(true, Ordering::Relaxed);
+        svc.send(Job::SetCleanup(None));
+        svc.send(Job::SetCleanup(Some(70)));
+        svc.finish();
+        assert_eq!(svc.cleanup().limit, None, "indice in memoria");
+    }
+
+    #[test]
+    fn service_turns_cleanup_on_and_off() {
+        let (svc, rx, root) = service("clean-job", true);
+        let p = put(&root, "R6", "R6_2026-12-02_10-00-00.mp4");
+        svc.send(Job::Refresh(root.join("clip")));
+        settle(&rx);
+        assert_eq!(svc.cleanup(), CleanupState::default());
+        // Limite 0 GB: tutto è di troppo.
+        svc.send(Job::SetCleanup(Some(0)));
+        settle(&rx);
+        assert_eq!(svc.cleanup().limit, Some(0));
+        assert!(svc.snapshot()[0].expires.is_some());
+        svc.send(Job::SetFavorite(vec![svc.snapshot()[0].id], true));
+        settle(&rx);
+        let c = svc.snapshot()[0].clone();
+        assert!(c.favorite && c.expires.is_none());
+        svc.send(Job::SetFavorite(vec![c.id], false));
+        settle(&rx);
+        assert!(svc.snapshot()[0].expires.is_some());
+        svc.send(Job::SetLimit(50));
+        settle(&rx);
+        assert_eq!(svc.cleanup().limit, Some(50));
+        assert!(svc.snapshot()[0].expires.is_none(), "limite alzato");
+        svc.send(Job::SetLimit(0));
+        settle(&rx);
+        assert!(svc.snapshot()[0].expires.is_some());
+        svc.send(Job::SetCleanup(None));
+        svc.send(Job::SetLimit(0));
+        settle(&rx);
+        assert!(svc.snapshot()[0].expires.is_none());
+        assert_eq!(svc.cleanup(), CleanupState::default());
+        assert!(p.exists());
     }
 }

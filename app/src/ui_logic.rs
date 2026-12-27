@@ -1,7 +1,8 @@
 //! Calcoli della UI senza GPUI, testati anche su Linux.
 
+use clipping_core::cleanup::Plan;
 use clipping_core::config::{Codec, DeviceChoice};
-use clipping_core::library::{Clip, fmt_duration};
+use clipping_core::library::{Clip, fmt_duration, fmt_size};
 use clipping_core::media_math::encoder_codec;
 
 use crate::bridge::BufferStatus;
@@ -144,6 +145,18 @@ pub fn stage_width(width: f32, height: f32, below: f32) -> Option<f32> {
     Some(side.min(by_height).clamp(400.0, STAGE_MAX).floor())
 }
 
+/// Notifica "in scadenza": titolo e testo.
+pub fn expiring_text(n: usize) -> (String, String) {
+    (
+        format!("{n} clip in scadenza"),
+        format!(
+            "{} tra 7 giorni. Con la stella {} tieni.",
+            if n == 1 { "Eliminata" } else { "Eliminate" },
+            if n == 1 { "la" } else { "le" }
+        ),
+    )
+}
+
 /// Colonne della griglia per una larghezza di contenuto in pixel.
 pub fn columns(width_px: f32) -> usize {
     ((width_px / 300.0).floor() as usize).max(1)
@@ -156,6 +169,8 @@ pub enum MenuItem {
     /// Al posto di Carica mentre la clip è in coda o in caricamento.
     CancelUpload,
     CopyLink,
+    Favorite,
+    Unfavorite,
     Rename,
     OpenFolder,
     Properties,
@@ -171,6 +186,8 @@ impl MenuItem {
             MenuItem::Upload => "Carica su Fireshare",
             MenuItem::CancelUpload => "Annulla caricamento",
             MenuItem::CopyLink => "Copia link",
+            MenuItem::Favorite => "Aggiungi alle preferite",
+            MenuItem::Unfavorite => "Togli dalle preferite",
             MenuItem::Rename => "Rinomina",
             MenuItem::OpenFolder => "Apri cartella",
             MenuItem::Properties => "Proprietà",
@@ -183,6 +200,7 @@ impl MenuItem {
         match self {
             MenuItem::Edit => Some("Invio"),
             MenuItem::Upload => Some("U"),
+            MenuItem::Favorite | MenuItem::Unfavorite => Some("P"),
             MenuItem::Rename => Some("F2"),
             MenuItem::Properties => Some("Alt+Invio"),
             MenuItem::Delete => Some("Canc"),
@@ -197,6 +215,8 @@ impl MenuItem {
             MenuItem::Upload => "upload",
             MenuItem::CancelUpload => "x",
             MenuItem::CopyLink => "link",
+            MenuItem::Favorite => "star",
+            MenuItem::Unfavorite => "star-on",
             MenuItem::Rename => "rename",
             MenuItem::OpenFolder => "folder",
             MenuItem::Properties => "eye",
@@ -220,6 +240,11 @@ pub fn menu_items(clip: &Clip, can_upload: bool, busy: bool) -> Vec<(MenuItem, b
     if clip.uploaded_url.is_some() {
         v.push((MenuItem::CopyLink, true));
     }
+    v.push(if clip.favorite {
+        (MenuItem::Unfavorite, true)
+    } else {
+        (MenuItem::Favorite, true)
+    });
     // Il taglio rapido sta solo nel player (scelta utente 2026-12-04).
     v.extend([
         (MenuItem::Rename, true),
@@ -229,6 +254,59 @@ pub fn menu_items(clip: &Clip, can_upload: bool, busy: bool) -> Vec<(MenuItem, b
         (MenuItem::Delete, true),
     ]);
     v
+}
+
+/// Peso delle clip per gioco, dal più pesante: al massimo `max` voci, le
+/// altre insieme in fondo (`None`).
+pub fn by_game(clips: &[Clip], max: usize) -> Vec<(Option<String>, u64)> {
+    let mut sum = std::collections::BTreeMap::<&str, u64>::new();
+    for c in clips {
+        *sum.entry(&c.game).or_default() += c.size_bytes;
+    }
+    let mut v: Vec<(Option<String>, u64)> = sum
+        .into_iter()
+        .map(|(g, b)| (Some(g.to_string()), b))
+        .collect();
+    v.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    if v.len() > max {
+        let rest = v.split_off(max.saturating_sub(1));
+        v.push((None, rest.iter().map(|(_, b)| b).sum()));
+    }
+    v
+}
+
+/// Nota sotto "Limite" in Impostazioni → Spazio. `first`: quando si eliminano
+/// le prime ("il 3 gen").
+pub fn limit_note(p: &Plan, limit: u64, on: bool, first: Option<&str>) -> String {
+    if p.total <= limit {
+        return format!("Restano {} prima del limite", fmt_size(limit - p.total));
+    }
+    let over = fmt_size(p.total - limit);
+    let n = p.over.len();
+    if n == 0 {
+        return format!("{over} oltre, ma sono tutte clip da tenere: niente da eliminare");
+    }
+    let mut s = match (on, first) {
+        (true, Some(when)) if n == 1 => {
+            format!("{over} oltre: 1 clip in scadenza, eliminata {when}")
+        }
+        (true, Some(when)) => {
+            format!("{over} oltre: {n} clip in scadenza, le prime eliminate {when}")
+        }
+        (true, None) => format!("{over} oltre: {n} clip in scadenza"),
+        (false, _) if n == 1 => format!("{over} oltre: 1 clip andrebbe in scadenza"),
+        (false, _) => format!("{over} oltre: {n} clip andrebbero in scadenza"),
+    };
+    if p.short {
+        s += ". Le altre sono da tenere: si resta sopra il limite";
+    }
+    s
+}
+
+/// Cosa fa il tasto delle preferite su più clip: se una sola non ha la
+/// stella la mette a tutte, altrimenti la toglie a tutte.
+pub fn star_on(stars: &[bool]) -> bool {
+    stars.iter().any(|s| !s)
 }
 
 /// Valore di uno slider: arrotondato al passo e dentro i limiti.
@@ -550,6 +628,8 @@ mod tests {
             bitrate_kbps: 20_300,
             audio_tracks: 1,
             uploaded_url: None,
+            favorite: false,
+            expires: None,
             edited: None,
         }
     }
@@ -582,7 +662,8 @@ mod tests {
     fn menu_for_local_and_uploaded() {
         let mut c = clip();
         let items = menu_items(&c, false, false);
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 8);
+        assert!(items.contains(&(MenuItem::Favorite, true)));
         assert!(items.contains(&(MenuItem::SelectMany, true)));
         assert!(!items.iter().any(|(i, _)| *i == MenuItem::CopyLink));
         assert!(items.contains(&(MenuItem::Upload, false)));
@@ -594,12 +675,68 @@ mod tests {
         assert!(!items.iter().any(|(i, _)| *i == MenuItem::Upload));
         c.uploaded_url = Some("https://x/w/1".into());
         let items = menu_items(&c, true, false);
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 9);
         assert!(items.contains(&(MenuItem::Properties, true)));
         assert!(items.contains(&(MenuItem::CopyLink, true)));
         assert!(items.contains(&(MenuItem::Upload, true)));
         assert!(items.contains(&(MenuItem::Edit, true)));
         assert_eq!(items.last(), Some(&(MenuItem::Delete, true)));
+    }
+
+    #[test]
+    fn favorites_menu_and_many() {
+        let mut c = clip();
+        c.favorite = true;
+        let items = menu_items(&c, true, false);
+        assert!(items.contains(&(MenuItem::Unfavorite, true)));
+        assert!(!items.iter().any(|(i, _)| *i == MenuItem::Favorite));
+        assert!(star_on(&[true, false]) && star_on(&[false]));
+        assert!(!star_on(&[true, true]));
+    }
+
+    #[test]
+    fn space_by_game_groups_the_rest() {
+        let clips: Vec<Clip> = [("A", 1), ("B", 5), ("A", 3), ("C", 2), ("D", 1)]
+            .into_iter()
+            .map(|(g, b)| Clip {
+                game: g.into(),
+                size_bytes: b,
+                ..clip()
+            })
+            .collect();
+        let v = by_game(&clips, 3);
+        assert_eq!(v, [(Some("B".into()), 5), (Some("A".into()), 4), (None, 3)]);
+        assert_eq!(by_game(&clips, 4).len(), 4);
+        assert!(by_game(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn limit_notes() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let mut p = Plan {
+            total: 94 * GB,
+            ..Default::default()
+        };
+        assert_eq!(
+            limit_note(&p, 100 * GB, true, None),
+            "Restano 6,0 GB prima del limite"
+        );
+        p.over = vec![1, 2];
+        assert_eq!(
+            limit_note(&p, 90 * GB, true, Some("il 3 gen")),
+            "4,0 GB oltre: 2 clip in scadenza, le prime eliminate il 3 gen"
+        );
+        assert_eq!(
+            limit_note(&p, 90 * GB, false, None),
+            "4,0 GB oltre: 2 clip andrebbero in scadenza"
+        );
+        p.over.clear();
+        assert!(limit_note(&p, 90 * GB, true, None).ends_with("niente da eliminare"));
+        assert_eq!(
+            expiring_text(1).1,
+            "Eliminata tra 7 giorni. Con la stella la tieni."
+        );
+        assert_eq!(expiring_text(3).0, "3 clip in scadenza");
     }
 
     #[test]

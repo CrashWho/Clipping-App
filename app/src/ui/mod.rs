@@ -19,6 +19,7 @@ use crate::upload::UploadService;
 mod card;
 mod editor;
 mod export_dialog;
+mod favorites;
 mod fireshare_form;
 mod grid;
 mod home;
@@ -31,6 +32,7 @@ mod ring;
 mod selection;
 mod settings;
 mod shell;
+mod space;
 pub mod theme;
 mod thumb_cache;
 mod upload_dialog;
@@ -84,6 +86,8 @@ pub fn run(
     uploads: Arc<UploadService>,
     root: PathBuf,
 ) {
+    let up = uploads.clone();
+    library.set_uploading(move || up.states().into_keys().collect());
     Application::new()
         .with_assets(theme::Assets)
         .run(move |cx: &mut App| {
@@ -91,6 +95,7 @@ pub fn run(
             input::bind_keys(cx);
             menu::bind_keys(cx);
             selection::bind_keys(cx);
+            favorites::bind_keys(cx);
             player::bind_keys(cx);
             editor::bind_keys(cx);
             #[cfg(windows)]
@@ -228,9 +233,13 @@ fn handle(ev: UiEvent, cx: &mut App) {
         UiEvent::ClipSaved(_)
         | UiEvent::LibraryChanged
         | UiEvent::Uploads
+        | UiEvent::Expiring(_)
         | UiEvent::UpdateReady(_) => {
             if let Some(root) = root_entity(cx) {
-                root.update(cx, |_, cx| cx.notify());
+                root.update(cx, |r, cx| {
+                    r.check_cleanup(cx);
+                    cx.notify()
+                });
             }
         }
     }

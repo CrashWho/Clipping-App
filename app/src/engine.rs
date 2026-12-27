@@ -525,7 +525,7 @@ type Blocks = (i64, Vec<(AudioTrack, Vec<f32>)>);
 
 /// Cartella dei segmenti del buffer su disco:
 /// `%LOCALAPPDATA%\Clipping\buffer` (la cache temporanea altrove).
-fn spool_dir() -> std::path::PathBuf {
+pub fn spool_dir() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)

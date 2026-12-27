@@ -36,6 +36,8 @@ pub struct BufferStatus {
     /// Perché il buffer è fermo quando non è una pausa voluta; Clipping
     /// riprova da solo.
     pub problem: Option<String>,
+    /// Disco quasi pieno: titolo e testo dell'avviso.
+    pub disk: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -57,6 +59,8 @@ pub enum UiEvent {
     UpdateReady(u32),
     /// La tray ha cambiato le liste dei giochi nel config: la UI le rilegge.
     GamesChanged,
+    /// Clip appena messe in scadenza dalla pulizia automatica.
+    Expiring(usize),
     /// Upload non riuscito: l'avviso offre "Riprova" per quella clip.
     UploadFailed {
         id: i64,
@@ -74,6 +78,8 @@ pub enum TrayCmd {
     ConfigChanged,
     /// Scaricato un nuovo elenco dei giochi: si rifanno i controlli.
     GameListUpdated,
+    /// Clip messe in scadenza: notifica.
+    Expiring(usize),
     Quit,
 }
 
@@ -107,6 +113,15 @@ impl Bridge {
 
     pub fn to_ui(&self, ev: UiEvent) {
         let _ = self.ui_tx.unbounded_send(ev);
+    }
+
+    /// Eventi della libreria: le scadenze vanno anche alla tray, per la
+    /// notifica a finestra chiusa.
+    pub fn library_event(&self, ev: UiEvent) {
+        if let UiEvent::Expiring(n) = ev {
+            self.to_tray(TrayCmd::Expiring(n));
+        }
+        self.to_ui(ev);
     }
 
     pub fn set_tray_hwnd(&self, hwnd: isize) {

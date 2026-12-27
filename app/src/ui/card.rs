@@ -11,6 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 
+use super::favorites::{expiry_chip, star_button};
 use super::input::TextInput;
 use super::shell::{Root, badge};
 use super::theme;
@@ -153,10 +154,11 @@ pub fn card(
                 .child(fmt_duration(clip.duration_ms)),
         )
         .child(
-            // Azioni rapide, visibili al passaggio del mouse.
+            // Azioni rapide, visibili al passaggio del mouse; la stella
+            // accesa si vede sempre.
             div()
                 .absolute()
-                .right(px(8.))
+                .right(px(44.))
                 .top(px(8.))
                 .flex()
                 .gap(px(6.))
@@ -180,7 +182,18 @@ pub fn card(
                         cx.stop_propagation();
                     }),
                 )),
-        );
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(8.))
+                .top(px(8.))
+                .when(!clip.favorite, |d| {
+                    d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                })
+                .child(star_button(clip, cx)),
+        )
+        .when(upload.is_none(), |d| d.children(expiry_chip(clip, now)));
     div()
         .id(("card", id as u64))
         .group(group)

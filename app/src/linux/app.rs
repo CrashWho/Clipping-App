@@ -28,8 +28,10 @@ use super::ipc::{self, Cmd, Incoming};
 use super::toast::{Kind, Toast};
 use super::tray::{GameItems, MenuCmd, Tray};
 use crate::bridge::{BufferStatus, TrayCmd, UiEvent};
-use crate::engine::{Engine, SavedClip, default_save_root};
+use crate::disk::{self, DiskGuard};
+use crate::engine::{Engine, SavedClip, default_save_root, spool_dir};
 use crate::recover::Recovery;
+use crate::ui_logic::expiring_text;
 use crate::{log_msg, sound, toast};
 
 const STATUS_EVERY: Duration = Duration::from_secs(5);
@@ -111,6 +113,10 @@ pub fn run() {
         super::ui_process::run();
         return;
     }
+    if args.iter().any(|a| a == "--pulizia") {
+        tidy();
+        return;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "clipping            apre Clipping (o la sua finestra)\n\
@@ -175,6 +181,44 @@ pub fn run() {
     ipc::cleanup();
 }
 
+/// Quanto dopo l'avvio o una clip salvata parte la pulizia automatica.
+const TIDY_SOON: Duration = Duration::from_secs(60);
+/// Ogni quanto si ripete.
+const TIDY_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// `clipping --pulizia`: un giro di pulizia automatica, poi esce.
+fn tidy() {
+    let cfg = Config::load(&config_path());
+    let root = cfg.save_root.clone().unwrap_or_else(default_save_root);
+    let done = crate::library::tidy_once(
+        &app_data().join("library.db"),
+        local_data().join("thumbs"),
+        &root,
+    );
+    let events = done.unwrap_or_else(|e| {
+        log_msg(&format!("pulizia: {e:#}"));
+        Vec::new()
+    });
+    for ev in events {
+        let (kind, title, sub) = match ev {
+            UiEvent::Expiring(n) => {
+                let (title, sub) = expiring_text(n);
+                (Kind::Info, title, sub)
+            }
+            UiEvent::Error(m) => {
+                log_msg(&m);
+                (Kind::Warning, "Libreria".into(), m)
+            }
+            _ => continue,
+        };
+        if cfg.notify
+            && let Err(e) = Toast::new().and_then(|mut t| t.show(kind, &title, &sub))
+        {
+            log_msg(&format!("notifica: {e:#}"));
+        }
+    }
+}
+
 enum Ev {
     Ipc(Incoming),
     Menu(MenuCmd),
@@ -192,6 +236,8 @@ enum Ev {
 struct SaveDone {
     game: String,
     result: Result<SavedClip>,
+    /// Spazio libero dopo il salvataggio.
+    free: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +255,10 @@ struct App {
     ui_link: u64,
     /// Processo della finestra lanciato da noi, finché non esce.
     ui_child: Option<Child>,
+    /// Processo della pulizia automatica (`--pulizia`) in corso.
+    tidy_child: Option<Child>,
+    /// Quando lanciarlo di nuovo.
+    tidy_at: Instant,
     last_saved: Option<Instant>,
     /// Riavvii automatici dopo un errore.
     recovery: Recovery,
@@ -216,6 +266,7 @@ struct App {
     problem: Option<String>,
     /// Avviso audio già mostrato (vedi `EngineStatus::audio_note`).
     audio_note: Option<String>,
+    disk: DiskGuard,
     cfg: Config,
     names: BTreeMap<String, String>,
     state: State,
@@ -304,10 +355,13 @@ fn controller(tx: Sender<Ev>, rx: mpsc::Receiver<Ev>, open_ui: bool) -> Result<(
         ui: None,
         ui_link: 0,
         ui_child: None,
+        tidy_child: None,
+        tidy_at: Instant::now() + TIDY_SOON,
         last_saved: None,
         recovery: Recovery::default(),
         problem: None,
         audio_note: None,
+        disk: DiskGuard::default(),
         cfg,
         names,
         state: State::Starting,
@@ -354,7 +408,9 @@ fn controller(tx: Sender<Ev>, rx: mpsc::Receiver<Ev>, open_ui: bool) -> Result<(
         if now >= next_status {
             next_status = now + STATUS_EVERY;
             app.refresh_status();
+            app.check_disk();
             app.reap_ui();
+            app.tidy_tick();
         }
         if now >= next_follow {
             next_follow = now + FOLLOW_EVERY;
@@ -381,6 +437,9 @@ fn controller(tx: Sender<Ev>, rx: mpsc::Receiver<Ev>, open_ui: bool) -> Result<(
         while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
             thread::sleep(Duration::from_millis(200));
         }
+    }
+    if let Some(mut child) = app.tidy_child.take() {
+        let _ = child.wait();
     }
     drop(app);
     Ok(())
@@ -524,6 +583,10 @@ impl App {
                     self.listed.clear();
                     self.ignored = None;
                 }
+                TrayCmd::Expiring(n) => {
+                    let (title, sub) = expiring_text(n);
+                    self.notice(Kind::Info, &title, &sub);
+                }
                 TrayCmd::Quit => self.quit = true,
             },
             Ev::UiGone(link) if link != self.ui_link => {}
@@ -596,6 +659,12 @@ impl App {
             // Sta partendo: si collegherà da sola.
             return;
         }
+        // Chi pulisce non sa cosa si apre nella finestra: si ferma prima. Se
+        // era a metà, la prossima scansione rimette a posto l'indice.
+        if let Some(mut c) = self.tidy_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         // Stesso binario già montato (AppImage): niente secondo montaggio.
         let exe = std::env::current_exe().unwrap_or_else(|_| exe_path());
         match std::process::Command::new(exe).arg("--ui").spawn() {
@@ -610,6 +679,29 @@ impl App {
             && !matches!(c.try_wait(), Ok(None))
         {
             self.ui_child = None;
+        }
+    }
+
+    /// Pulizia automatica a finestra chiusa: la libreria vive nel processo
+    /// della finestra, qui se ne lancia uno breve, e solo se è accesa.
+    fn tidy_tick(&mut self) {
+        if let Some(c) = &mut self.tidy_child {
+            if matches!(c.try_wait(), Ok(None)) {
+                return;
+            }
+            self.tidy_child = None;
+        }
+        if Instant::now() < self.tidy_at || self.ui.is_some() || self.ui_child.is_some() {
+            return;
+        }
+        self.tidy_at = Instant::now() + TIDY_EVERY;
+        if !clipping_core::index::cleanup_enabled(&app_data().join("library.db")) {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| exe_path());
+        match std::process::Command::new(exe).arg("--pulizia").spawn() {
+            Ok(c) => self.tidy_child = Some(c),
+            Err(e) => log_msg(&format!("pulizia: {e}")),
         }
     }
 
@@ -762,6 +854,21 @@ impl App {
         if let Some(tray) = &mut self.tray {
             tray.set_tip(&tip);
         }
+    }
+
+    /// Controllo dello spazio su disco, una volta al minuto mentre si registra.
+    fn check_disk(&mut self) {
+        let recording = self.engine.is_some() && self.game_window.is_some();
+        let (clips, spool) = self.disk_dirs();
+        if let Some((title, sub)) = self.disk.tick(recording, &self.cfg, clips, spool) {
+            log_msg(&title);
+            self.notice(Kind::Warning, &title, &sub);
+        }
+    }
+
+    /// Cartella delle clip e, se il buffer è su disco, la sua.
+    fn disk_dirs(&self) -> (PathBuf, Option<PathBuf>) {
+        (self.save_root(), self.cfg.buffer_on_disk.then(spool_dir))
     }
 
     fn refresh_status(&mut self) {
@@ -994,11 +1101,13 @@ impl App {
             }
         };
         let tx = self.tx.clone();
+        let (clips, spool) = self.disk_dirs();
         let spawned = thread::Builder::new()
             .name("clipping-save-request".into())
             .spawn(move || {
                 let result = engine.save_clip(&game);
-                let _ = tx.send(Ev::Saved(SaveDone { game, result }));
+                let free = disk::measure(&clips, spool.as_deref());
+                let _ = tx.send(Ev::Saved(SaveDone { game, result, free }));
             });
         if let Err(e) = spawned {
             self.feedback(Kind::Error, "Clip non salvata", &e.into());
@@ -1006,20 +1115,35 @@ impl App {
     }
 
     fn saved(&mut self, done: SaveDone) {
+        let low = self.disk.saved(done.free, done.result.is_ok(), &self.cfg);
         match done.result {
             Ok(clip) => {
                 let secs = toast::clip_secs(clip.duration_us);
                 log_msg(&format!("clip salvata: {} ({secs} s)", clip.path.display()));
-                let sub = toast::saved_subtitle(secs);
+                // Una notifica sola: con poco spazio dice quello.
+                let sub = match low {
+                    Some((title, _)) => {
+                        log_msg(&title);
+                        title
+                    }
+                    None => toast::saved_subtitle(secs),
+                };
                 self.feedback_text(Kind::Saved, "Clip salvata", &sub);
                 self.last_saved = Some(Instant::now());
                 // La finestra (se aperta) la aggiunge alla libreria; se no
                 // la trova alla prossima apertura.
                 self.send_ui(UiEvent::ClipSaved(clip.path.clone()));
+                self.tidy_at = self.tidy_at.min(Instant::now() + TIDY_SOON);
             }
             Err(e) => {
                 log_msg(&format!("clip non salvata ({}): {e:#}", done.game));
-                self.feedback(Kind::Error, "Clip non salvata", &e);
+                if let Some((title, _)) = low {
+                    // Di solito è proprio il motivo.
+                    log_msg(&title);
+                    self.feedback_text(Kind::Error, "Clip non salvata", &title);
+                } else {
+                    self.feedback(Kind::Error, "Clip non salvata", &e);
+                }
             }
         }
         if let Some(engine) = &self.engine {
@@ -1037,10 +1161,15 @@ impl App {
         if self.cfg.sound {
             let wav = match kind {
                 Kind::Saved => sound::SAVED,
-                Kind::Error => sound::ERROR,
+                _ => sound::ERROR,
             };
             sound::play(wav, self.cfg.sound_volume);
         }
+        self.notice(kind, title, subtitle);
+    }
+
+    /// Solo la notifica, senza suono.
+    fn notice(&mut self, kind: Kind, title: &str, subtitle: &str) {
         if self.cfg.notify
             && let Some(toast) = &mut self.toast
             && let Err(e) = toast.show(kind, title, subtitle)
@@ -1072,6 +1201,7 @@ impl App {
             audio_note: engine_st.and_then(|s| s.audio_note),
             no_hw_encoder: self.no_hw_encoder,
             problem: self.problem.clone(),
+            disk: self.disk.current(),
         };
         self.send_ui(UiEvent::Buffer(st));
     }

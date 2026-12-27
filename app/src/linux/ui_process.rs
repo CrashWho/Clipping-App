@@ -69,7 +69,7 @@ pub fn run() {
     let library = match LibraryService::start(
         &app_data().join("library.db"),
         local_data().join("thumbs"),
-        move |ev| lib_bridge.to_ui(ev),
+        move |ev| lib_bridge.library_event(ev),
     ) {
         Ok(l) => Arc::new(l),
         Err(e) => {
@@ -82,7 +82,7 @@ pub fn run() {
                 "Non riesco ad aprire l'indice della libreria: i titoli dati alle clip \
                  non verranno salvati. Dettagli nel log."
                     .into(),
-                move |ev| lib_bridge.to_ui(ev),
+                move |ev| lib_bridge.library_event(ev),
             ))
         }
     };
@@ -126,11 +126,13 @@ pub fn run() {
         },
     ));
     bridge.to_ui(UiEvent::Open);
-    crate::ui::run(bridge, rx, library, uploads.clone(), root);
+    crate::ui::run(bridge, rx, library.clone(), uploads.clone(), root);
     // Finestra chiusa: export e upload in corso finiscono prima di uscire.
     let mut waited = 0;
     while waited < 1800 && (uploads.busy() || crate::editor::export::busy()) {
         thread::sleep(Duration::from_secs(1));
         waited += 1;
     }
+    // Stelle, titoli, limite e link appena mandati: prima vanno nell'indice.
+    library.finish();
 }

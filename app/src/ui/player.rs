@@ -349,6 +349,12 @@ impl Root {
             .cloned();
         let title = clip.as_ref().map(display_title).unwrap_or_default();
         let sub = clip.as_ref().map(|c| c.game.clone()).unwrap_or_default();
+        let star_id = p.id;
+        let star_label = if clip.as_ref().is_some_and(|c| c.favorite) {
+            "Preferita"
+        } else {
+            "Aggiungi alle preferite"
+        };
         let dur = p.pb.duration_us();
         let pos = p.pb.position_us();
         let playing = p.pb.is_playing();
@@ -642,22 +648,31 @@ impl Root {
             .flex_col()
             .gap(px(10.))
             .child(
-                div().flex().items_center().gap(px(12.)).child(back).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .line_height(px(18.))
-                        .child(
-                            div()
-                                .font_family(theme::DISPLAY)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(15.))
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(div().text_size(px(12.)).text_color(theme::dim()).child(sub)),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(back)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .line_height(px(18.))
+                            .child(
+                                div()
+                                    .font_family(theme::DISPLAY)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(div().text_size(px(12.)).text_color(theme::dim()).child(sub)),
+                    )
+                    .child(div().flex_1())
+                    .child(small_button("player-star", star_label, "P").on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_favorite(vec![star_id], cx)),
+                    )),
             )
             .child(video)
             .child(bar)

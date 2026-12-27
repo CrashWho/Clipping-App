@@ -218,10 +218,14 @@ fn run(
                 &mut progress,
             )
         });
+        // Prima il link, poi lo stato: la pulizia automatica non deve mai
+        // vedere una clip né in caricamento né caricata.
+        if let Ok(url) = &result {
+            mark(req.id, Some(url.clone()));
+        }
         set(req.id, None);
         match result {
             Ok(url) => {
-                mark(req.id, Some(url.clone()));
                 notify(UiEvent::Uploaded { id: req.id, url });
             }
             Err(_) if stopped() => notify(UiEvent::Uploads),
