@@ -128,12 +128,16 @@ impl Root {
             },
         );
         window.focus(&input.read(cx).focus_handle(cx));
+        // Il campo si vede solo sulla clip in primo piano o in vista.
+        self.selected = Some(id);
+        self.anchor = Some(id);
+        self.clips.follow = true;
         self.rename = Some(Renaming { id, input });
         self.rename_sub = Some(sub);
         cx.notify();
     }
 
-    fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rename = None;
         self.rename_sub = None;
         window.focus(&self.focus);
@@ -273,6 +277,8 @@ impl Root {
     pub(super) fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu(cx);
+        } else if self.rename.is_some() {
+            self.end_rename(window, cx);
         } else if self.props.take().is_some()
             || std::mem::take(&mut self.settings.space.ask)
             || self.close_upload_dialog(cx)

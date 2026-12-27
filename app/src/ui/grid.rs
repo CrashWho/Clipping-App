@@ -12,7 +12,7 @@ use gpui::{
 use super::card::{self, thumb};
 use super::clips::{follow, scroll_to, scrolled};
 use super::favorites::{empty_text, star_icon, star_tip};
-use super::shell::{PAD, Root, TOP_H, kbd, tip};
+use super::shell::{PAD, Root, TOP_H, UPDATE_H, kbd, tip, update_shown};
 use super::{Ui, theme};
 use crate::ui_logic::{FIRESHARE_MISSING, upload_label};
 
@@ -127,7 +127,6 @@ fn day_head(title: String, clips: &[&Clip]) -> gpui::Div {
 
 pub fn render(
     root: &mut Root,
-    all: &[Clip],
     list: &[&Clip],
     days: &[Range<usize>],
     cols: usize,
@@ -160,7 +159,11 @@ pub fn render(
     }
     // Sotto resta il posto per le barre che galleggiano.
     total += 24.0;
-    let view = f32::from(window.viewport_size().height) - TOP_H - HEAD_H - DOCK_H;
+    let view = f32::from(window.viewport_size().height)
+        - TOP_H
+        - HEAD_H
+        - DOCK_H
+        - if update_shown(root) { UPDATE_H } else { 0.0 };
     let mut at = scrolled(&root.clips.grid_scroll, true).clamp(0.0, (total - view).max(0.0));
     if std::mem::take(&mut root.clips.follow)
         && let Some(i) = list.iter().position(|c| Some(c.id) == root.clips.shown)
@@ -185,7 +188,7 @@ pub fn render(
             day_head(title(d), &list[d.clone()])
         }))
         .child(div().flex_1())
-        .children(expiring_pill(root, all, cx))
+        .children(expiring_pill(root, list, cx))
         .child(root.sort_pill(cx));
 
     let body: AnyElement = if list.is_empty() {
@@ -254,19 +257,21 @@ pub fn render(
         .into_any_element()
 }
 
-/// "In scadenza, 4": mostra solo quelle; c'è solo se la pulizia ne ha.
-fn expiring_pill(root: &Root, all: &[Clip], cx: &mut Context<Root>) -> Option<impl IntoElement> {
-    let n = all
-        .iter()
-        .filter(|c| c.expires.is_some() && !root.is_pending_delete(c.id))
-        .count();
-    let on = root.clips.expiring;
+/// "In scadenza, 4": mostra in griglia solo quelle dell'elenco aperto; c'è
+/// solo se la pulizia ne ha.
+pub(super) fn expiring_pill(
+    root: &Root,
+    list: &[&Clip],
+    cx: &mut Context<Root>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let n = list.iter().filter(|c| c.expires.is_some()).count();
+    let on = root.clips.grid && root.clips.expiring;
     let ink = if on {
         theme::graphite()
     } else {
         theme::muted()
     };
-    (n > 0).then(|| {
+    (n > 0 || on).then(|| {
         div()
             .id("expiring")
             .h(px(32.))
@@ -291,8 +296,10 @@ fn expiring_pill(root: &Root, all: &[Clip], cx: &mut Context<Root>) -> Option<im
             .tooltip(tip(
                 "Eliminate presto dalla pulizia: con la stella le tieni",
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.clips.expiring = !this.clips.expiring;
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.clips.expiring = !on;
+                this.clips.grid = true;
+                this.clips.from_search = false;
                 this.clips.follow = true;
                 cx.notify();
             }))

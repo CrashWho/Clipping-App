@@ -1,7 +1,7 @@
 //! Preferite (stella, tasto P) e clip in scadenza per la pulizia automatica.
 
 use clipping_core::cleanup::expiry_label;
-use clipping_core::library::Clip;
+use clipping_core::library::{Clip, display_title};
 use gpui::{
     App, Context, FontWeight, IntoElement, KeyBinding, ParentElement, Styled, Window, actions, div,
     px, svg,
@@ -9,7 +9,8 @@ use gpui::{
 
 use super::clips::List;
 use super::menu::LIB_KEYS;
-use super::shell::Root;
+use super::notice::Action;
+use super::shell::{Page, Root};
 use super::{Ui, theme};
 use crate::library::Job;
 use crate::ui_logic::star_on;
@@ -72,7 +73,27 @@ impl Root {
             .map(|c| c.favorite)
             .collect();
         if !stars.is_empty() {
-            lib.send(Job::SetFavorite(ids, star_on(&stars)));
+            let on = star_on(&stars);
+            lib.send(Job::SetFavorite(ids.clone(), on));
+            // Le clip che escono dall'elenco: la scelta passa a quella
+            // accanto, e una stella tolta per sbaglio si rimette.
+            if self.page == Page::Clips && !on && self.clips.list == List::Favorites {
+                self.leave_clips(&ids);
+                if let [id] = ids[..] {
+                    let name = all
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(display_title)
+                        .unwrap_or_default();
+                    self.show_undo(
+                        format!("«{name}» tolta dalle preferite"),
+                        Action::Restar(id),
+                        cx,
+                    );
+                }
+            } else if on && self.clips.grid && self.clips.expiring {
+                self.leave_clips(&ids);
+            }
         }
     }
 

@@ -51,6 +51,13 @@ impl Root {
             self.anchor = Some(id);
             if self.multi.is_empty() {
                 self.select_mode = false;
+            } else if !self.select_mode
+                && let [one] = self.multi[..]
+            {
+                // Tolta la penultima: resta una scelta semplice, su quella.
+                self.selected = Some(one);
+                self.anchor = Some(one);
+                self.multi.clear();
             }
         } else {
             self.multi.clear();

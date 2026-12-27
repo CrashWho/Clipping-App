@@ -33,7 +33,7 @@ pub(super) struct ClipsView {
     /// Tutte in griglia invece di una alla volta.
     pub grid: bool,
     /// Griglia aperta dalla ricerca: si chiude svuotandola.
-    from_search: bool,
+    pub from_search: bool,
     /// Clip mostrate, nell'ordine: per frecce e Maiusc+clic.
     pub nav: Vec<i64>,
     /// Righe della griglia; nella striscia una sola.
@@ -138,7 +138,8 @@ impl Root {
     pub(super) fn search_changed(&mut self, cx: &mut Context<Self>) {
         let empty = self.search_text(cx).trim().is_empty();
         if empty && self.clips.from_search {
-            self.clips.grid = false;
+            // Con più clip scelte si resta in griglia: lì si vede quali.
+            self.clips.grid = self.many();
             self.clips.from_search = false;
         } else if !empty && !matches!(self.page, Page::Projects | Page::Editor) {
             if self.page != Page::Clips {
@@ -197,6 +198,17 @@ impl Root {
             .selected
             .filter(|id| self.clips.nav.contains(id))
             .or(self.clips.nav.first().copied());
+        // Un titolo che si stava scrivendo su una clip che non si vede più:
+        // il campo è sparito, quindi si lascia perdere.
+        if self.rename.as_ref().is_some_and(|r| {
+            if self.clips.grid {
+                !self.clips.nav.contains(&r.id)
+            } else {
+                self.clips.shown != Some(r.id)
+            }
+        }) {
+            self.end_rename(window, cx);
+        }
         // Per giorno solo se l'ordine è nel tempo.
         let days = if matches!(self.clips.sort, Sort::Newest | Sort::Oldest) {
             let days: Vec<_> = list.iter().map(|c| c.sort_time().date()).collect();
@@ -207,7 +219,7 @@ impl Root {
         if self.clips.grid {
             let cols = columns(super::shell::content_width(window));
             self.clips.rows = grid_rows(&days, cols);
-            grid::render(self, &all, &list, &days, cols, window, cx)
+            grid::render(self, &list, &days, cols, window, cx)
         } else {
             // Una riga sola: su e giù restano fermi.
             self.clips.rows.clear();

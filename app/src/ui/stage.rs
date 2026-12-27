@@ -482,6 +482,10 @@ fn strip(
                 .tooltip(tip("Tutte le clip in griglia"))
                 .on_click(cx.listener(|this, _, _, cx| this.show_grid(cx))),
         )
+        .children(
+            grid::expiring_pill(root, list, cx)
+                .map(|p| p.occlude().absolute().right(px(PAD)).top(px(7.)).h(px(28.))),
+        )
 }
 
 /// Una clip della striscia: clic = in grande, doppio clic = parte.

@@ -343,7 +343,7 @@ impl Root {
     }
 
     pub(super) fn save_trim(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.player.as_mut() else {
+        let Some(p) = self.player.as_ref() else {
             return;
         };
         if p.saving.is_some() {
@@ -358,16 +358,30 @@ impl Root {
             );
             return;
         }
-        let (id, src) = (p.id, p.path.clone());
+        let (id, src, m) = (p.id, p.path.clone(), p.marks);
+        self.trim(id, src, m.start_us, m.end_us, cx);
+    }
+
+    /// Taglia `src` senza ricomprimere, in un file nuovo accanto.
+    pub(super) fn trim(
+        &mut self,
+        id: i64,
+        src: PathBuf,
+        start_us: i64,
+        end_us: i64,
+        cx: &mut Context<Self>,
+    ) {
         let dir = src.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let stem = src
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "clip".into());
         let dst = unique_name(&dir, &stem, "taglio");
-        let args = trim_args(&src, &dst, p.marks.start_us, p.marks.end_us);
+        let args = trim_args(&src, &dst, start_us, end_us);
         let cancel = Arc::new(AtomicBool::new(false));
-        p.saving = Some(cancel.clone());
+        if let Some(p) = self.player.as_mut().filter(|p| p.id == id) {
+            p.saving = Some(cancel.clone());
+        }
         cx.notify();
         let task = cx.background_executor().spawn({
             let dst = dst.clone();
@@ -383,9 +397,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |r, cx| {
-                let here = r.player.as_mut().filter(|p| p.id == id);
-                let retry = here.is_some();
-                if let Some(p) = here {
+                if let Some(p) = r.player.as_mut().filter(|p| p.id == id) {
                     p.saving = None;
                 }
                 match res {
@@ -398,12 +410,14 @@ impl Root {
                         r.show_info(format!("Taglio salvato: {name}"), cx);
                     }
                     Err(e) if e == "annullato" => {}
-                    // Senza più la clip aperta non c'è niente da riprovare.
-                    Err(e) if !retry => r.show_error(format!("Taglio non riuscito: {e}"), cx),
                     Err(e) => r.show_error_action(
                         "Taglio non riuscito",
                         e.to_string(),
-                        super::notice::Action::RetryTrim,
+                        super::notice::Action::RetryTrim {
+                            id,
+                            start_us,
+                            end_us,
+                        },
                         cx,
                     ),
                 }
@@ -545,12 +559,14 @@ impl Root {
                     let x = f32::from(ev.position.x - b.origin.x);
                     let w = f32::from(b.size.width);
                     let (start, end) = (ms * w, me * w);
-                    let drag = if (start - 6.0..=start + HANDLE).contains(&x) {
-                        Drag::Start
-                    } else if (end - HANDLE..=end + 6.0).contains(&x) {
-                        Drag::End
-                    } else {
-                        Drag::Seek
+                    let on_start = (start - 6.0..=start + HANDLE).contains(&x);
+                    let on_end = (end - HANDLE..=end + 6.0).contains(&x);
+                    // Taglio corto: le due prese si coprono, vale la più vicina.
+                    let drag = match (on_start, on_end) {
+                        (true, true) if x > (start + end) / 2.0 => Drag::End,
+                        (true, _) => Drag::Start,
+                        (false, true) => Drag::End,
+                        (false, false) => Drag::Seek,
                     };
                     if !this.load_player(window, cx) {
                         return;

@@ -13,9 +13,9 @@ use clipping_core::projects::{
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Subscription, Window, anchored, deferred, div, img,
-    prelude::FluentBuilder, px, relative, svg,
+    IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, canvas,
+    deferred, div, img, point, prelude::FluentBuilder, px, relative, svg,
 };
 
 use super::card::thumb;
@@ -653,9 +653,36 @@ fn cover(clips: &[PathBuf], thumbs: &Path, w: f32) -> gpui::Div {
         .w(px(w))
         .h(px(THUMB_H))
         .flex_none()
+        .relative()
         .flex()
         .gap(px(2.))
         .children(slices)
+        .when(n > 1, |d| d.child(corners(R)))
+}
+
+/// Copre gli angoli in alto col colore della pagina: un'immagine ritagliata
+/// (più clip affiancate) ha gli angoli tondi fuori dal riquadro.
+fn corners(r: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let (y, k) = (b.origin.y, px(r * 0.448));
+            for (x, dir) in [(b.origin.x, 1.0), (b.origin.x + b.size.width, -1.0)] {
+                let mut p = PathBuilder::fill();
+                p.move_to(point(x, y));
+                p.line_to(point(x + px(r) * dir, y));
+                p.cubic_bezier_to(point(x, y + px(r)), point(x + k * dir, y), point(x, y + k));
+                p.close();
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, theme::graphite());
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// Scheda di un progetto: doppio clic = apri, tasto destro = menu.
@@ -720,6 +747,11 @@ fn card(
         fmt_ago(local(s.modified), now)
     );
     let (state, color) = status(s, now);
+    // Con più file mancanti la riga dice quanti: qui quali.
+    let lost = (s.missing.len() > 1).then(|| {
+        let names: Vec<String> = s.missing.iter().map(|p| file_name(p)).collect();
+        SharedString::from(format!("Mancano: {}", names.join(", ")))
+    });
     let export = match s.export {
         ExportState::Never => "Esporta",
         _ => "Esporta di nuovo",
@@ -793,7 +825,17 @@ fn card(
                 .child(strip(s))
                 .child(div().mt(px(8.)).child(title))
                 .child(line().text_color(theme::muted()).child(sub))
-                .child(line().text_color(color).child(state))
+                .child(
+                    line()
+                        .id(SharedString::from(format!("proj-state-{key}")))
+                        .text_color(color)
+                        .child(state)
+                        .when_some(lost, |d, names| {
+                            d.tooltip(move |_, cx| {
+                                cx.new(|_| super::shell::Tip(names.clone())).into()
+                            })
+                        }),
+                )
                 .child(acts),
         )
         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
