@@ -435,7 +435,6 @@ impl Reader {
             .retain(|s| on || matches!(s, Sample::Audio { .. }));
     }
 
-    /// Salta a `us`: il primo video restituito è quello che copre `us`.
     /// Vero se il video si sta decodificando sulla GPU (dopo il primo frame).
     pub fn hw_decoding(&self) -> bool {
         self.video
@@ -443,6 +442,13 @@ impl Reader {
             .is_some_and(|v| unsafe { !(*v.ctx).hw_frames_ctx.is_null() })
     }
 
+    /// Come `seek` ma in avanti e senza saltare: i frame che finiscono prima
+    /// di `us` si decodificano e basta, senza convertirli.
+    pub fn skip_to(&mut self, us: i64) {
+        self.skip_before = self.skip_before.max(us);
+    }
+
+    /// Salta a `us`: il primo video restituito è quello che copre `us`.
     pub fn seek(&mut self, us: i64) -> Result<()> {
         let us = us.max(0);
         // SAFETY: contesti aperti.

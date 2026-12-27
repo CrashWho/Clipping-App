@@ -19,3 +19,4 @@ pub mod scene;
 pub mod spool;
 pub mod stretch;
 pub mod timeline;
+pub mod vocoder;

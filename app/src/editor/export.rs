@@ -7,6 +7,7 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
@@ -35,6 +36,7 @@ pub struct ExportJob {
     /// File e nome del montaggio esportato.
     pub montage: Option<(PathBuf, String)>,
     total_us: i64,
+    started: Instant,
     progress: Arc<AtomicI64>,
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
@@ -118,6 +120,7 @@ impl ExportJob {
             upload,
             montage,
             total_us,
+            started: Instant::now(),
             progress,
             cancel,
             result,
@@ -137,6 +140,15 @@ impl ExportJob {
         (self.progress.load(Ordering::Acquire) as f32 / self.total_us as f32).clamp(0.0, 1.0)
     }
 
+    /// Avanzamento da mostrare: "42%, circa 25 s".
+    pub fn status(&self) -> String {
+        let f = self.fraction();
+        match time_left(f, self.started.elapsed()) {
+            Some(left) => format!("{:.0}%, {left}", f * 100.0),
+            None => format!("{:.0}%", f * 100.0),
+        }
+    }
+
     /// Esito, una volta finito.
     pub fn finished(&self) -> Option<Result<(), String>> {
         self.result
@@ -144,6 +156,24 @@ impl ExportJob {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// Quanto manca, se il resto va come la parte `f` già fatta in `elapsed`.
+/// Niente finché è presto per dirlo.
+fn time_left(f: f32, elapsed: Duration) -> Option<String> {
+    if f < 0.01 || f >= 1.0 || elapsed < Duration::from_secs(2) {
+        return None;
+    }
+    let secs = elapsed.as_secs_f32() * (1.0 - f) / f;
+    // Arrotondato, così non balla a ogni frame.
+    Some(match secs.ceil() as u64 {
+        0..=5 => "pochi secondi".into(),
+        s @ 6..=55 => format!("circa {} s", s.div_ceil(5) * 5),
+        s => match (s + 30) / 60 {
+            m @ 0..=59 => format!("circa {} min", m.max(1)),
+            m => format!("circa {} h {} min", m / 60, m % 60),
+        },
+    })
 }
 
 /// Decodifica in avanti di un elemento video, a piena risoluzione.
@@ -178,6 +208,8 @@ impl Dec {
         if self.ended || self.last.is_some_and(|l| want <= l + half) {
             return Ok(None);
         }
+        // Accelerato: i frame in mezzo non si vedono.
+        self.reader.skip_to(want);
         let mut got = None;
         loop {
             match self.reader.read()? {
@@ -384,6 +416,19 @@ fn run(
 /// (o lavapipe). `cargo test -p clipping export:: -- --ignored`.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn time_left_is_rounded() {
+        let left = |f, s| super::time_left(f, std::time::Duration::from_secs(s));
+        assert_eq!(left(0.5, 1), None);
+        assert_eq!(left(0.001, 10), None);
+        assert_eq!(left(0.5, 22).as_deref(), Some("circa 25 s"));
+        assert_eq!(left(0.9, 18).as_deref(), Some("pochi secondi"));
+        assert_eq!(left(0.5, 57).as_deref(), Some("circa 1 min"));
+        assert_eq!(left(0.25, 60).as_deref(), Some("circa 3 min"));
+        assert_eq!(left(0.01, 60).as_deref(), Some("circa 1 h 39 min"));
+        assert_eq!(left(1.0, 60), None);
+    }
+
     use std::process::Command;
 
     use clipping_core::montage::Piece;

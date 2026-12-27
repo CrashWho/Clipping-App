@@ -208,7 +208,7 @@ impl Root {
                                         .flex_1()
                                         .font_family(theme::MONO)
                                         .text_color(theme::dim())
-                                        .child(format!("{:.0}%", f * 100.0)),
+                                        .child(job.status()),
                                 )
                                 .child(
                                     div()
@@ -264,7 +264,7 @@ impl Root {
                     .flex_none()
                     .font_family(theme::MONO)
                     .text_color(theme::muted())
-                    .child(format!("{:.0}%", job.fraction() * 100.0)),
+                    .child(job.status()),
             )
             .child(
                 secondary("export-pill-cancel", "Annulla").on_click(cx.listener(|_, _, _, cx| {
