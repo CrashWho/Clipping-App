@@ -1,4 +1,4 @@
-//! Impostazioni → Spazio: quanto pesano le clip, gioco per gioco, e la
+//! Impostazioni → Salvataggio: quanto pesano le clip, gioco per gioco, e la
 //! pulizia automatica.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use gpui::{
 
 use super::settings::Knob;
 use super::shell::Root;
-use super::widgets::{button, dialog_box, scrim, toggle};
+use super::widgets::{button, dialog_box, option, option_with, scrim, toggle};
 use super::{Ui, theme};
 use crate::library::Job;
 use crate::ui_logic::{by_game, limit_note};
@@ -102,15 +102,21 @@ impl Root {
             .settings
             .space
             .free
-            .map(|f| format!("di clip. Sul disco restano liberi {}.", fmt_size(f)));
+            .map(|f| format!("Sul disco restano liberi {}.", fmt_size(f)));
         div()
-            .mb(px(14.))
-            .p(px(24.))
-            .rounded(px(22.))
+            .flex_1()
+            .min_w(px(440.))
+            .p(px(22.))
+            .rounded(px(20.))
             .bg(theme::surf())
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_color(theme::muted())
+                    .child("Spazio usato dalle clip"),
+            )
             .child(
                 div()
                     .flex()
@@ -129,9 +135,9 @@ impl Root {
                     .child(
                         div()
                             .pb(px(8.))
-                            .text_size(px(14.))
+                            .text_size(px(13.))
                             .text_color(theme::muted())
-                            .child(free.unwrap_or_else(|| "di clip.".into())),
+                            .children(free),
                     ),
             )
             .when(total > 0, |d| d.child(bar).child(legend))
@@ -190,43 +196,44 @@ impl Root {
                 .into_any_element(),
         };
         vec![
-            line(
+            option_with(
                 "Pulizia automatica",
-                match problem {
-                    Some(p) => div().text_color(theme::danger()).child(p),
-                    None => div().child(
-                        "Oltre il limite, le clip più vecchie vanno in scadenza. \
-                         Dopo 7 giorni sono eliminate per sempre.",
-                    ),
-                },
-                // Il margine interno del toggle non sposta il bordo destro.
-                div().mr(px(-10.)).child(toggle(
+                Some(match problem {
+                    Some(p) => div()
+                        .text_color(theme::danger())
+                        .child(p)
+                        .into_any_element(),
+                    None => "Oltre il limite, le clip più vecchie vanno in scadenza. \
+                             Dopo 7 giorni sono eliminate per sempre."
+                        .into_any_element(),
+                }),
+                toggle(
                     "cleanup-on",
                     on,
                     "",
                     move |this, _, cx| this.toggle_cleanup(on, cx),
                     cx,
-                )),
+                ),
             ),
-            line(
+            option(
                 "Limite",
-                div().child(note),
+                Some(&note),
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(16.))
-                    .child(div().w(px(200.)).child(knob))
+                    .gap(px(14.))
+                    .child(div().w(px(130.)).child(knob))
                     .child(
                         div()
-                            .w(px(104.))
+                            .min_w(px(84.))
                             .flex()
                             .justify_end()
                             .child(div().child(value)),
                     ),
             ),
-            line(
+            option(
                 "Mai eliminate",
-                div().child(
+                Some(
                     "Preferite, rinominate, caricate su Fireshare, usate in un progetto, tagli, \
                      export e video non registrati da Clipping",
                 ),
@@ -344,37 +351,4 @@ fn big(text: String) -> gpui::Div {
         .line_height(px(30.))
         .whitespace_nowrap()
         .child(text)
-}
-
-/// Riga: nome e nota a sinistra, controllo a destra.
-fn line(label: &'static str, note: gpui::Div, control: impl IntoElement) -> AnyElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(24.))
-        .gap_y(px(10.))
-        .py(px(18.))
-        .border_t_1()
-        .border_color(theme::line())
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(260.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .mt(px(2.))
-                        .text_size(px(13.))
-                        .text_color(theme::muted())
-                        .child(note),
-                ),
-        )
-        .child(div().flex_none().child(control))
-        .into_any_element()
 }

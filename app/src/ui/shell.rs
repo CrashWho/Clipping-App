@@ -1,7 +1,7 @@
 //! Finestra principale: barra in alto (segno, pagine a parole, ricerca,
 //! Impostazioni, anello del buffer, Salva) e contenuto.
 
-use clipping_core::library::{Filter, Sort, game_badge};
+use clipping_core::library::{Sort, game_badge};
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -12,6 +12,7 @@ use gpui::{
 use super::input::{InputEvent, TextInput};
 use super::thumb_cache::ThumbCache;
 
+use super::clips::List;
 use super::menu::{OpenMenu, Renaming};
 use super::ring::{dial, mark};
 use super::settings::Settings;
@@ -22,18 +23,16 @@ use crate::ui_logic::buffer_lines;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
-    Home,
-    Library,
+    Clips,
     Projects,
-    Uploaded,
     Settings,
-    Player,
     Editor,
 }
 
 pub struct Root {
     pub(super) page: Page,
-    pub(super) sort: Sort,
+    /// Elenco delle clip: filtri, ordine, scorrimento.
+    pub(super) clips: super::clips::ClipsView,
     pub(super) search: Entity<TextInput>,
     pub(super) buffer: BufferStatus,
     /// Avvisi in basso a destra, il più recente in fondo.
@@ -51,8 +50,6 @@ pub struct Root {
     library: std::sync::Arc<crate::library::LibraryService>,
     /// Clip selezionata (clic sulla card).
     pub(super) selected: Option<i64>,
-    /// Filtro scelto con le pillole nella pagina Libreria.
-    pub(super) lib_filter: Filter,
     /// Motivo per cui la pulizia è ferma, già detto.
     pub(super) cleanup_problem: Option<String>,
     pub(super) menu: Option<OpenMenu>,
@@ -64,15 +61,6 @@ pub struct Root {
     pub(super) select_mode: bool,
     /// Punto di partenza per Maiusc+clic.
     pub(super) anchor: Option<i64>,
-    /// Ordine delle card mostrate e colonne: per frecce e Maiusc+clic.
-    pub(super) nav: Vec<i64>,
-    pub(super) nav_cols: usize,
-    /// Scorrimento della griglia (le frecce portano la card in vista).
-    pub(super) grid_scroll: gpui::UniformListScrollHandle,
-    /// Elenco della Home: scorrimento e riga di ogni clip di `nav` (in mezzo
-    /// ci sono i titoli dei giorni).
-    pub(super) home_scroll: gpui::ScrollHandle,
-    pub(super) home_rows: Vec<usize>,
     /// Pillola dell'ordine aperta.
     pub(super) sort_open: bool,
     /// Finestra "Proprietà" aperta su questa clip.
@@ -81,8 +69,10 @@ pub struct Root {
     pub(super) upload_dlg: Option<super::upload_dialog::UploadDlg>,
     /// Finestra appena chiusa: il focus torna alla libreria.
     pub(super) upload_refocus: bool,
-    /// Player aperto (pagina Player).
+    /// Clip caricata nel player (play o taglio).
     pub(super) player: Option<super::player::PlayerView>,
+    /// Volume, barra e maniglie del taglio.
+    pub(super) controls: super::player::Controls,
     /// Editor aperto (pagina Editor).
     pub(super) editor: Option<super::editor::EditorView>,
     pub(super) settings: Settings,
@@ -102,7 +92,7 @@ impl Root {
             &search,
             window,
             |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Changed => cx.notify(),
+                InputEvent::Changed => this.search_changed(cx),
                 // Esc: ricerca vuota e di nuovo solo l'icona.
                 InputEvent::Cancel => {
                     input.update(cx, |t, cx| t.set_text("", cx));
@@ -115,8 +105,8 @@ impl Root {
         focus.focus(window);
         let warning = cx.global::<Ui>().library.warning().map(str::to_string);
         let mut root = Root {
-            page: Page::Home,
-            sort: Sort::Newest,
+            page: Page::Clips,
+            clips: Default::default(),
             search,
             buffer: BufferStatus::default(),
             notices: Vec::new(),
@@ -124,7 +114,6 @@ impl Root {
             pending_delete: Vec::new(),
             library: cx.global::<Ui>().library.clone(),
             selected: None,
-            lib_filter: Filter::All,
             cleanup_problem: None,
             menu: None,
             rename: None,
@@ -132,16 +121,12 @@ impl Root {
             multi: Vec::new(),
             select_mode: false,
             anchor: None,
-            nav: Vec::new(),
-            nav_cols: 1,
-            grid_scroll: gpui::UniformListScrollHandle::new(),
-            home_scroll: gpui::ScrollHandle::new(),
-            home_rows: Vec::new(),
             sort_open: false,
             props: None,
             upload_dlg: None,
             upload_refocus: false,
             player: None,
+            controls: super::player::Controls::load(),
             editor: None,
             export_hidden: false,
             export_setup: None,
@@ -205,51 +190,61 @@ impl Root {
         }
     }
 
-    pub(super) fn filter(&self) -> Filter {
-        match &self.page {
-            Page::Uploaded => Filter::Uploaded,
-            Page::Library => self.lib_filter.clone(),
-            _ => Filter::All,
-        }
-    }
-
     pub(super) fn search_text(&self, cx: &App) -> String {
         self.search.read(cx).text().to_string()
     }
 
     pub(super) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.rename = None;
+        self.rename_sub = None;
         self.settings.space.reload();
         self.multi.clear();
         self.sort_open = false;
+        self.clips.game_open = false;
         cx.notify();
     }
 
-    /// Pagine a parole, al centro della barra: quella aperta è chiara.
-    fn nav_words(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let word = |id: &'static str, label: &'static str, page: Page, cx: &mut Context<Self>| {
-            let on = self.page == page;
+    /// Elenchi a parole accanto al segno: quello aperto è chiaro.
+    fn nav_words(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = |l: List| self.page == Page::Clips && self.clips.list == l;
+        let word = |id: &'static str, label: &'static str, on: bool| {
             div()
                 .id(id)
                 .h(px(40.))
-                .px(px(13.))
+                .px(px(if narrow { 9. } else { 12. }))
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if on {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if on { theme::bone() } else { theme::muted() })
                 .hover(|s| s.text_color(theme::bone()))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.go(page.clone(), cx)))
         };
         div()
             .flex()
             .flex_none()
-            .child(word("nav-home", "Home", Page::Home, cx))
-            .child(word("nav-lib", "Libreria", Page::Library, cx))
-            .child(word("nav-proj", "Progetti", Page::Projects, cx))
-            .child(word("nav-up", "Caricate", Page::Uploaded, cx))
+            .child(
+                word("nav-clips", "Clip", list(List::All))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_list(List::All, cx))),
+            )
+            .child(
+                word("nav-fav", "Preferite", list(List::Favorites))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_list(List::Favorites, cx))),
+            )
+            .child(
+                word("nav-proj", "Progetti", self.page == Page::Projects)
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Projects, cx))),
+            )
+            .child(
+                word("nav-up", "Caricate", list(List::Uploaded))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_list(List::Uploaded, cx))),
+            )
     }
 
     /// Ricerca: un'icona che si apre in un campo quando ci si scrive.
@@ -286,24 +281,23 @@ impl Root {
             .into_any_element()
     }
 
-    /// Segno a sinistra, pagine al centro, stato e Salva a destra. Se manca
-    /// spazio lo stato va in forma corta ("0:42 / 1:00"); sotto gli 880 px
-    /// (colonna stretta di niri) resta l'anello.
+    /// Segno, elenchi e gioco a sinistra; ricerca, stato e Salva a destra. Se
+    /// manca spazio lo stato va in forma corta ("0:42 / 1:00").
     fn top_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // Tiene viva la cache dei progetti (e la scadenza dell'Annulla).
         self.projects_refresh(cx);
         let width = f32::from(window.viewport_size().width);
-        let st = &self.buffer;
+        let st = self.buffer.clone();
         let recording = st.game.is_some() && !st.paused;
-        // Le frasi lunghe (in attesa, in pausa) solo se le pagine restano al
-        // centro; un problema invece si spiega appena c'è posto.
+        let narrow = width < 1100.0;
+        // Le frasi lunghe (in attesa, in pausa) solo se c'è posto.
         let wide = width
             >= if recording || st.problem.is_some() {
                 1100.0
             } else {
-                1360.0
+                1240.0
             };
-        let (title, sub) = buffer_lines(st, wide);
+        let (title, sub) = buffer_lines(&st, wide);
         let alarm = st.problem.is_some() || (st.audio_missing && st.game.is_some());
         let text_w = match (wide, recording) {
             (true, false) => 200.0,
@@ -315,9 +309,12 @@ impl Root {
         let can_resume = st.paused && !st.starting;
         let searching = !self.search_text(cx).is_empty()
             || self.search.read(cx).focus_handle(cx).is_focused(window);
-        // Il campo aperto prende il posto del testo, così le pagine non si
-        // spostano; un problema del buffer però si legge sempre.
-        let show_text = width >= 880.0 && (!searching || alarm);
+        // In finestra stretta il campo aperto prende il posto del testo; un
+        // problema del buffer però si legge sempre.
+        let show_text = !narrow || !searching || alarm;
+        let crowded = narrow && searching && show_text;
+        let game = (self.page != Page::Settings && !crowded)
+            .then(|| self.game_pill(narrow, cx).into_any_element());
         div()
             .flex()
             .flex_none()
@@ -326,21 +323,24 @@ impl Root {
             .px(px(PAD))
             .h(px(TOP_H))
             .child(
-                div().flex_1().flex().child(
-                    div()
-                        .id("mark")
-                        .size(px(30.))
-                        .flex_none()
-                        .cursor_pointer()
-                        .child(mark(30.))
-                        .tooltip(tip("Clipping"))
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Page::Home, cx))),
-                ),
+                div()
+                    .id("mark")
+                    .size(px(28.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(mark(28.))
+                    .tooltip(tip("Clipping"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go_list(List::All, cx);
+                        this.clips.grid = false;
+                    })),
             )
-            .child(self.nav_words(cx))
+            .child(self.nav_words(narrow, cx))
+            .children(game)
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -362,7 +362,7 @@ impl Root {
                             .gap(px(10.))
                             .ml(px(8.))
                             .mr(px(14.))
-                            .child(dial(st, 38.))
+                            .child(dial(&st, 34.))
                             .when(show_text, |d| {
                                 d.child(
                                     div()
@@ -416,7 +416,7 @@ impl Root {
     /// (dentro la pillola stessa, sopra la griglia).
     pub(super) fn sort_pill(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.sort_open;
-        let current = self.sort;
+        let current = self.clips.sort;
         let head = div()
             .id("sort")
             .h(px(32.))
@@ -427,7 +427,8 @@ impl Root {
             .text_color(theme::muted())
             .cursor_pointer()
             .hover(|s| s.text_color(theme::bone()))
-            .child(current.label())
+            .font_weight(FontWeight::MEDIUM)
+            .child(div().flex_1().child(current.label()))
             .child(
                 svg()
                     .path(theme::icon("chev"))
@@ -443,7 +444,7 @@ impl Root {
             .absolute()
             .top_0()
             .right_0()
-            .min_w(px(160.))
+            .when(open, |d| d.min_w(px(160.)))
             .bg(theme::surf())
             .rounded(px(if open { 18. } else { 16. }))
             .flex()
@@ -469,7 +470,8 @@ impl Root {
                         })
                         .child(s.label())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sort = s;
+                            this.clips.sort = s;
+                            this.clips.follow = true;
                             this.sort_open = false;
                             cx.notify();
                         })),
@@ -490,28 +492,26 @@ impl Root {
         div()
             .relative()
             .flex_none()
-            .w(px(160.))
+            .w(px(126.))
             .h(px(32.))
             .child(deferred(pill).with_priority(1))
     }
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.page.clone() {
-            Page::Settings => self.render_settings(cx),
-            Page::Player => self.render_player(cx),
+            Page::Settings => self.render_settings(window, cx),
             Page::Editor => self.render_editor(window, cx),
-            Page::Home => super::home::render(self, window, cx),
+            Page::Clips => self.render_clips(window, cx),
             Page::Projects => self.render_projects(window, cx),
-            _ => super::grid::render(self, window, cx),
         }
     }
 }
 
 /// Margine laterale delle pagine.
-pub(super) const PAD: f32 = 40.0;
+pub(super) const PAD: f32 = 32.0;
 
 /// Altezza della barra in alto.
-pub(super) const TOP_H: f32 = 76.0;
+pub(super) const TOP_H: f32 = 68.0;
 
 /// Larghezza utile del contenuto: finestra meno i margini.
 pub(super) fn content_width(window: &Window) -> f32 {
@@ -519,7 +519,7 @@ pub(super) fn content_width(window: &Window) -> f32 {
 }
 
 /// Tooltip di testo semplice.
-pub(super) struct Tip(SharedString);
+pub(super) struct Tip(pub(super) SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -740,7 +740,8 @@ impl Render for Root {
             editor: self.editor.is_some(),
             clip: self.player.as_ref().map(|p| p.id),
         });
-        let top = self.top_bar(window, cx);
+        // L'editor ha la sua barra, con lo stato del buffer dentro.
+        let top = (self.page != Page::Editor).then(|| self.top_bar(window, cx));
         let content = self.content(window, cx);
         let menu = self.render_menu(cx);
         let props = self.render_props(cx);
@@ -750,7 +751,6 @@ impl Render for Root {
         let proj_overlay = self.render_projects_overlay(cx);
         let notice = self.render_notice(cx);
         let sel_bar = self.render_selection_bar(cx);
-        let exp_bar = self.render_expiring_bar(cx);
         let space_dlg = self.render_space_dialog(cx);
         div()
             .key_context("Library")
@@ -769,6 +769,12 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_sel_up))
             .on_action(cx.listener(Self::on_sel_down))
             .on_action(cx.listener(Self::on_montage_key))
+            .on_action(cx.listener(Self::on_edit_key))
+            .on_action(cx.listener(Self::on_play_pause))
+            .on_action(cx.listener(Self::on_seek_back))
+            .on_action(cx.listener(Self::on_seek_fwd))
+            .on_action(cx.listener(Self::on_mark_in))
+            .on_action(cx.listener(Self::on_mark_out))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 this.settings_mouse_move(ev.position.x, ev.dragging(), cx);
                 this.player_mouse_move(ev.position.x, ev.dragging(), cx);
@@ -791,10 +797,8 @@ impl Render for Root {
             .font_family(theme::UI)
             .text_size(px(13.))
             .line_height(px(19.))
-            .child(top)
-            .when(crate::updater::ready_build().is_some(), |d| {
-                d.child(update_bar(cx))
-            })
+            .children(top)
+            .when(update_shown(self), |d| d.child(update_bar(cx)))
             .child(content)
             .children(menu)
             .children(props)
@@ -803,10 +807,16 @@ impl Render for Root {
             .children(export_setup)
             .children(proj_overlay)
             .children(sel_bar)
-            .children(exp_bar)
             .children(space_dlg)
             .children(notice)
     }
+}
+
+/// Altezza della barra "Aggiornamento pronto", margine compreso.
+pub(super) const UPDATE_H: f32 = 52.0;
+
+pub(super) fn update_shown(root: &Root) -> bool {
+    root.page != Page::Editor && crate::updater::ready_build().is_some()
 }
 
 /// Barra "Aggiornamento pronto" con il tasto Riavvia.

@@ -1,4 +1,4 @@
-//! Controlli delle impostazioni: riga, slider, interruttore, scelta a segmenti.
+//! Controlli delle impostazioni: riquadro, riga, slider, interruttore, scelta a segmenti.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -48,6 +48,78 @@ pub fn row(label: &str, note: Option<&str>, control: impl IntoElement) -> impl I
                 }),
         )
         .child(div().flex_1().min_w(CONTROL_MIN_W).child(control))
+}
+
+/// Riga di un riquadro: nome e nota a sinistra, controllo a destra; sotto se
+/// non c'è posto.
+pub fn option(label: &str, note: Option<&str>, control: impl IntoElement) -> gpui::AnyElement {
+    option_with(
+        label,
+        note.map(|n| div().child(n.to_string()).into_any_element()),
+        control,
+    )
+}
+
+/// Come [`option`], con una nota fatta a mano.
+pub fn option_with(
+    label: &str,
+    note: Option<gpui::AnyElement>,
+    control: impl IntoElement,
+) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(20.))
+        .gap_y(px(10.))
+        .py(px(13.))
+        .border_t_1()
+        .border_color(theme::line())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label.to_string()),
+                )
+                .when_some(note, |d, n| {
+                    d.child(div().text_color(theme::muted()).child(n))
+                }),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// Riquadro delle impostazioni con un titolo e le sue righe.
+pub fn panel(title: Option<&str>, rows: Vec<gpui::AnyElement>) -> gpui::Div {
+    div()
+        .rounded(px(20.))
+        .bg(theme::surf())
+        .px(px(22.))
+        .pt(px(if title.is_some() { 16. } else { 5. }))
+        .pb(px(5.))
+        .when_some(title, |d, t| {
+            d.child(
+                div()
+                    .mb(px(4.))
+                    .font_family(theme::DISPLAY)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(16.))
+                    .line_height(px(24.))
+                    .child(t.to_string()),
+            )
+        })
+        // Le righe hanno una linea sopra: quella della prima finisce sotto il
+        // bordo e non si vede.
+        .child(
+            div()
+                .overflow_hidden()
+                .child(div().mt(px(-1.)).flex().flex_col().children(rows)),
+        )
 }
 
 /// Slider orizzontale. `track` riceve i limiti della barra a ogni frame, così
@@ -184,7 +256,7 @@ pub fn toggle(
                         }),
                 ),
         )
-        .child(label.to_string())
+        .when(!label.is_empty(), |d| d.child(label.to_string()))
         .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)))
 }
 
@@ -289,7 +361,7 @@ pub fn dropdown(
     // compaiono dentro, spingendo giù quello che c'è sotto.
     let mut shell = div()
         .id(SharedString::from(format!("{id}-box")))
-        .w(px(300.))
+        .w(px(250.))
         .flex()
         .flex_col()
         .bg(theme::raised())

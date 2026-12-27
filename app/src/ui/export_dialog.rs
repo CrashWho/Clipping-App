@@ -156,7 +156,7 @@ impl Root {
                             // I tag si scelgono in libreria: nell'editor Invio
                             // ed Esc andrebbero all'editor sotto la finestra.
                             if r.page == Page::Editor {
-                                r.page = Page::Library;
+                                r.page = Page::Clips;
                             }
                             r.open_upload_dialog(id, cx);
                         }

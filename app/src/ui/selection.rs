@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, KeyBinding, Modifiers,
-    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Window, actions, div,
+    ParentElement, StatefulInteractiveElement, Styled, Window, actions, div,
     prelude::FluentBuilder, px, svg,
 };
 
@@ -13,22 +13,20 @@ use clipping_core::library::Clip;
 use clipping_core::montage::{self, Piece};
 use clipping_core::project::{Project, project_path};
 
+use super::menu::LIB_KEYS;
 use super::shell::{Page, Root};
 use super::{Ui, theme};
-use crate::ui_logic::{grid_step, id_range, toggle_id};
+use crate::ui_logic::{id_range, toggle_id};
 
 actions!(library, [SelLeft, SelRight, SelUp, SelDown, MakeMontage]);
 
-/// Come le altre scorciatoie della libreria: fuori dai campi di testo.
-const KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor && !ExportSetup";
-
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("left", SelLeft, Some(KEYS)),
-        KeyBinding::new("right", SelRight, Some(KEYS)),
-        KeyBinding::new("up", SelUp, Some(KEYS)),
-        KeyBinding::new("down", SelDown, Some(KEYS)),
-        KeyBinding::new("m", MakeMontage, Some(KEYS)),
+        KeyBinding::new("left", SelLeft, Some(LIB_KEYS)),
+        KeyBinding::new("right", SelRight, Some(LIB_KEYS)),
+        KeyBinding::new("up", SelUp, Some(LIB_KEYS)),
+        KeyBinding::new("down", SelDown, Some(LIB_KEYS)),
+        KeyBinding::new("m", MakeMontage, Some(LIB_KEYS)),
     ]);
 }
 
@@ -37,13 +35,13 @@ impl Root {
     /// Maiusc = tutte fra l'ultima scelta e questa.
     pub(super) fn click_card(&mut self, id: i64, m: Modifiers, cx: &mut Context<Self>) {
         if m.shift
-            && let Some(a) = self.anchor
+            && let Some(a) = self.anchor.or(self.clips.shown)
         {
-            self.multi = id_range(&self.nav, a, id);
+            self.multi = id_range(&self.clips.nav, a, id);
             self.selected = Some(id);
         } else if m.control || self.select_mode {
             if self.multi.is_empty()
-                && let Some(s) = self.selected
+                && let Some(s) = self.clips.shown
                 && s != id
             {
                 self.multi.push(s);
@@ -53,6 +51,13 @@ impl Root {
             self.anchor = Some(id);
             if self.multi.is_empty() {
                 self.select_mode = false;
+            } else if !self.select_mode
+                && let [one] = self.multi[..]
+            {
+                // Tolta la penultima: resta una scelta semplice, su quella.
+                self.selected = Some(one);
+                self.anchor = Some(one);
+                self.multi.clear();
             }
         } else {
             self.multi.clear();
@@ -60,6 +65,8 @@ impl Root {
             self.anchor = Some(id);
         }
         if self.many() {
+            // Più clip si vedono e si scelgono meglio in griglia.
+            self.clips.grid = true;
             self.selection_hint(cx);
         }
         cx.notify();
@@ -73,6 +80,8 @@ impl Root {
         }
         self.selected = Some(id);
         self.anchor = Some(id);
+        self.clips.grid = true;
+        self.clips.follow = true;
         self.selection_hint(cx);
         cx.notify();
     }
@@ -85,15 +94,6 @@ impl Root {
                 "Ctrl+clic aggiunge o toglie una clip, Maiusc+clic prende un intervallo.".into(),
                 cx,
             );
-        }
-    }
-
-    /// Clip evidenziate: quelle scelte, o la sola selezionata.
-    pub(super) fn highlighted(&self) -> Vec<i64> {
-        if self.multi.is_empty() {
-            self.selected.into_iter().collect()
-        } else {
-            self.multi.clone()
         }
     }
 
@@ -111,38 +111,6 @@ impl Root {
         self.multi.clear();
         cx.notify();
         true
-    }
-
-    fn step(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.upload_dlg.is_some() || self.rename.is_some() {
-            return;
-        }
-        // La Home senza ricerca è una colonna, non una griglia: si parte dalla
-        // clip in grande, che c'è anche senza averne scelta una.
-        let home = self.page == Page::Home && self.search_text(cx).trim().is_empty();
-        let from = if home {
-            self.selected.or(self.nav.first().copied())
-        } else {
-            self.selected
-        };
-        let Some(id) = grid_step(&self.nav, self.nav_cols, from, dx, dy) else {
-            return;
-        };
-        self.multi.clear();
-        self.select_mode = false;
-        self.selected = Some(id);
-        self.anchor = Some(id);
-        if let Some(i) = self.nav.iter().position(|x| *x == id) {
-            if home {
-                if let Some(row) = self.home_rows.get(i) {
-                    self.home_scroll.scroll_to_item(*row);
-                }
-            } else {
-                self.grid_scroll
-                    .scroll_to_item(i / self.nav_cols.max(1), ScrollStrategy::Top);
-            }
-        }
-        cx.notify();
     }
 
     pub(super) fn on_sel_left(&mut self, _: &SelLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -183,7 +151,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.page, Page::Home | Page::Library | Page::Uploaded)
+        if self.page != Page::Clips
             || self.upload_dlg.is_some()
             || self.props.is_some()
             || self.rename.is_some()
@@ -289,7 +257,7 @@ impl Root {
         Some(
             div()
                 .absolute()
-                .bottom(px(28.))
+                .bottom(px(12.))
                 .left_0()
                 .right_0()
                 .flex()

@@ -36,8 +36,10 @@ pub(super) enum Action {
     RetryUpload(i64),
     /// Rifà l'esportazione dall'editor (`true` = anche carica).
     RetryExport(bool),
-    /// Rifà il taglio rapido nel player.
-    RetryTrim,
+    /// Rifà il taglio rapido di quella clip, con quei tempi.
+    RetryTrim { id: i64, start_us: i64, end_us: i64 },
+    /// Rimette la stella tolta.
+    Restar(i64),
     /// Rimette le clip eliminate (gettone in `pending_delete`).
     UndoClips(u64),
     /// Ripristina il progetto eliminato.
@@ -49,7 +51,7 @@ pub(super) enum Action {
 impl Action {
     fn label(self) -> &'static str {
         match self {
-            Action::UndoClips(_) | Action::UndoProject => "Annulla",
+            Action::UndoClips(_) | Action::UndoProject | Action::Restar(_) => "Annulla",
             Action::RestartProject(_) => "Ricomincia",
             _ => "Riprova",
         }
@@ -191,7 +193,21 @@ impl Root {
         match action {
             Action::RetryUpload(clip) => self.start_upload(clip, cx),
             Action::RetryExport(upload) => self.start_export(upload, cx),
-            Action::RetryTrim => self.save_trim(cx),
+            Action::RetryTrim {
+                id,
+                start_us,
+                end_us,
+            } => {
+                if let Some(clip) = super::menu::clip_by_id(cx, id) {
+                    self.trim(id, clip.path, start_us, end_us, cx);
+                }
+            }
+            Action::Restar(clip) => {
+                let lib = &cx.global::<Ui>().library;
+                lib.send(Job::SetFavorite(vec![clip], true));
+                self.selected = Some(clip);
+                self.clips.follow = true;
+            }
             Action::UndoClips(token) => {
                 self.pending_delete.retain(|(t, _)| *t != token);
             }
@@ -227,14 +243,28 @@ impl Root {
             (1, _) => format!("{msg}. Un altro progetto ne usa qualcuna: lì mancherà."),
             (n, _) => format!("{msg}. Altri {n} progetti ne usano qualcuna: lì mancherà."),
         };
-        if self.selected.is_some_and(|s| ids.contains(&s)) {
-            self.selected = None;
-        }
-        self.multi.retain(|m| !ids.contains(m));
+        self.leave_clips(&ids);
         // Il gettone è l'id dell'avviso che verrà creato.
         let token = self.notice_seq + 1;
         self.pending_delete.push((token, ids));
         self.show_undo(msg, Action::UndoClips(token), cx);
+    }
+
+    /// `ids` escono dall'elenco: se c'è quella in primo piano tocca alla clip
+    /// dopo, o a quella prima.
+    pub(super) fn leave_clips(&mut self, ids: &[i64]) {
+        if let Some(i) = (self.clips.shown.filter(|s| ids.contains(s)))
+            .and_then(|s| self.clips.nav.iter().position(|x| *x == s))
+        {
+            let (before, after) = self.clips.nav.split_at(i);
+            self.selected = after
+                .iter()
+                .chain(before.iter().rev())
+                .find(|x| !ids.contains(x))
+                .copied();
+            self.clips.follow = true;
+        }
+        self.multi.retain(|m| !ids.contains(m));
     }
 
     fn commit_delete(&mut self, token: u64, cx: &mut Context<Self>) {
@@ -258,11 +288,11 @@ impl Root {
         let mut stack = div()
             .absolute()
             .right(px(PAD))
-            // Sopra la barra della selezione, se c'è.
-            .bottom(px(if self.many() || self.expiring_shown(cx) > 0 {
-                92.
-            } else {
-                28.
+            // Sopra la striscia delle clip o la barra della griglia.
+            .bottom(px(match self.page {
+                super::shell::Page::Clips if self.clips.grid => 92.,
+                super::shell::Page::Clips => super::stage::STRIP_H + 12.,
+                _ => 28.,
             }))
             .w(px(440.))
             .flex()
@@ -278,6 +308,9 @@ impl Root {
         let (border, icon, icon_color) = match n.kind {
             Kind::Error | Kind::Disk => (theme::danger(), "alert", theme::danger()),
             Kind::Info => (theme::ok(), "check", theme::ok()),
+            Kind::Undo if matches!(n.action, Some(Action::Restar(_))) => {
+                (theme::line_menu(), "star", theme::muted())
+            }
             Kind::Undo => (theme::line_menu(), "trash", theme::muted()),
         };
         let id = n.id;

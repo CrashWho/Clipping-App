@@ -1,5 +1,5 @@
-//! Pagina Progetti: un elenco dei `.clipproj` accanto alle clip, con la
-//! timeline di ognuno in miniatura e lo stato dell'export. Apri ed Esporta
+//! Pagina Progetti: i `.clipproj` accanto alle clip, prima quelli da
+//! esportare e poi gli esportati, con la timeline di ognuno in miniatura. Apri ed Esporta
 //! passano per l'editor; elimina sposta il progetto nel Cestino.
 
 use std::path::{Path, PathBuf};
@@ -13,14 +13,14 @@ use clipping_core::projects::{
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Subscription, Window, anchored, deferred, div, img,
-    prelude::FluentBuilder, px, relative, svg,
+    IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, canvas,
+    deferred, div, img, point, prelude::FluentBuilder, px, relative, svg,
 };
 
 use super::card::thumb;
 use super::input::{InputEvent, TextInput};
-use super::shell::{Page, Root, badge};
+use super::shell::{Page, Root, badge, content_width};
 use super::widgets::{menu_panel, menu_row};
 use super::{Ui, theme};
 use crate::shell_ops;
@@ -30,15 +30,9 @@ use crate::ui_logic::file_name;
 const REFRESH: Duration = Duration::from_secs(2);
 /// Per quanto resta il tasto Annulla dopo un'eliminazione (come l'avviso).
 const UNDO_FOR: Duration = super::notice::UNDO_FOR;
-const THUMB_W: f32 = 136.0;
-const THUMB_H: f32 = 76.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjFilter {
-    All,
-    ToExport,
-    Exported,
-}
+/// Altezza della miniatura e spazio fra le schede.
+const THUMB_H: f32 = 120.0;
+const GAP: f32 = 16.0;
 
 /// Di chi è un progetto.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +61,6 @@ struct Removed {
 
 #[derive(Default)]
 pub struct ProjectsState {
-    filter: Option<ProjFilter>,
     /// Dall'ultima lettura, i più recenti prima.
     cache: Vec<(ProjRef, Summary)>,
     read_at: Option<Instant>,
@@ -86,10 +79,6 @@ impl ProjectsState {
     /// File del progetto che si può ancora ripristinare.
     pub(super) fn removed_file(&self) -> Option<&Path> {
         self.removed.as_ref().map(|r| r.file.as_path())
-    }
-
-    fn filter(&self) -> ProjFilter {
-        self.filter.unwrap_or(ProjFilter::All)
     }
 
     /// Da rileggere al prossimo disegno (dopo elimina o ripristina).
@@ -336,129 +325,103 @@ impl Root {
 
     pub(super) fn render_projects(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.projects_refresh(cx);
         let now = chrono::Local::now().naive_local();
         let all = cx.global::<Ui>().library.snapshot();
-        let search = self.search_text(cx).to_lowercase();
-        let filter = self.projects.filter();
-        let total = self.projects.cache.len();
-        let todo = self
-            .projects
-            .cache
-            .iter()
-            .filter(|(_, s)| to_export(s))
-            .count();
-
-        let mut head = div().flex().flex_wrap().items_center().gap(px(16.)).child(
-            div()
-                .font_family(theme::DISPLAY)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(22.))
-                .child("Progetti"),
-        );
-        if total > 0 {
-            head = head
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(theme::dim())
-                        .child(format!(
-                            "{total} {}, {todo} da esportare",
-                            if total == 1 { "progetto" } else { "progetti" }
-                        )),
-                )
-                .child(div().flex_1())
-                .child(seg(filter, [total, todo, total - todo], cx));
-        } else {
-            head = head.child(div().flex_1());
-        }
-        head = head.child(new_button(cx));
-
+        let search = self.search_text(cx).trim().to_lowercase();
         let thumbs = cx.global::<Ui>().library.thumbs_dir().to_path_buf();
-        let rows: Vec<AnyElement> = self
-            .projects
-            .cache
-            .iter()
-            .filter(|(_, s)| match filter {
-                ProjFilter::All => true,
-                ProjFilter::ToExport => to_export(s),
-                ProjFilter::Exported => !to_export(s),
-            })
-            .filter_map(|(id, s)| {
-                let clip = match id {
-                    ProjRef::Clip(id) => Some(all.iter().find(|c| c.id == *id)?),
-                    ProjRef::Montage(_) => None,
-                };
-                let name = match clip {
-                    Some(c) => display_title(c),
-                    None => s.title.clone()?,
-                };
-                // Un montaggio si trova anche dal gioco delle sue clip.
-                let games = clip.map(|c| vec![c.game.as_str()]).unwrap_or_else(|| {
-                    s.clips
-                        .iter()
-                        .filter_map(|p| Some(all.iter().find(|c| c.path == *p)?.game.as_str()))
-                        .collect()
-                });
-                if !search.is_empty()
-                    && !name.to_lowercase().contains(&search)
-                    && !games.iter().any(|g| g.to_lowercase().contains(&search))
-                {
-                    return None;
-                }
-                let rename = self
-                    .projects
-                    .rename
-                    .as_ref()
-                    .filter(|(f, ..)| *f == s.file)
-                    .map(|(_, input, _)| input.clone());
-                Some(row(id, clip, &name, rename, s, &thumbs, now, cx))
-            })
-            .collect();
+        let width = content_width(window);
+        let cols = (((width + GAP) / (260.0 + GAP)).floor()).max(1.0);
+        let card_w = ((width - GAP * (cols - 1.0)) / cols).floor();
 
-        let body: AnyElement = if total == 0 {
-            empty(cx).into_any_element()
-        } else if rows.is_empty() {
-            super::grid::empty(if search.is_empty() {
-                "Nessun progetto in questo elenco."
+        let (mut todo, mut done) = (Vec::new(), Vec::new());
+        for (id, s) in &self.projects.cache {
+            let clip = match id {
+                ProjRef::Clip(id) => match all.iter().find(|c| c.id == *id) {
+                    Some(c) => Some(c),
+                    None => continue,
+                },
+                ProjRef::Montage(_) => None,
+            };
+            let Some(name) = clip.map(display_title).or_else(|| s.title.clone()) else {
+                continue;
+            };
+            // Un montaggio si trova anche dal gioco delle sue clip.
+            let games = clip.map(|c| vec![c.game.as_str()]).unwrap_or_else(|| {
+                s.clips
+                    .iter()
+                    .filter_map(|p| Some(all.iter().find(|c| c.path == *p)?.game.as_str()))
+                    .collect()
+            });
+            let found = search.is_empty()
+                || name.to_lowercase().contains(&search)
+                || games.iter().any(|g| g.to_lowercase().contains(&search));
+            let of_game = (self.clips.game.as_deref()).is_none_or(|g| games.contains(&g));
+            if !found || !of_game {
+                continue;
+            }
+            let rename = self
+                .projects
+                .rename
+                .as_ref()
+                .filter(|(f, ..)| *f == s.file)
+                .map(|(_, input, _)| input.clone());
+            let card = card(id, clip, &name, rename, s, &thumbs, card_w, now, cx);
+            if to_export(s) {
+                todo.push(card);
             } else {
-                "Nessun progetto trovato."
-            })
-            .into_any_element()
-        } else {
-            div()
-                .id("proj-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pb(px(24.))
-                .child(
-                    div()
-                        .rounded(px(22.))
-                        .bg(theme::surf())
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .children(rows),
-                )
-                .into_any_element()
-        };
+                done.push(card);
+            }
+        }
 
-        div()
-            .relative()
+        let head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(44.))
+            .child(if todo.is_empty() {
+                section("Progetti", 0)
+            } else {
+                section("Da esportare", todo.len())
+            })
+            .child(div().flex_1())
+            .child(new_button(cx));
+        let base = div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(18.))
-            .px(px(super::shell::PAD))
-            .pt(px(12.))
-            .child(head)
-            .child(body)
+            .px(px(super::shell::PAD));
+        if self.projects.cache.is_empty() {
+            return base.child(head).child(empty(cx)).into_any_element();
+        }
+        if todo.is_empty() && done.is_empty() {
+            return base
+                .child(head)
+                .child(super::grid::empty("Nessun progetto trovato."))
+                .into_any_element();
+        }
+        let cards = |v: Vec<AnyElement>| div().flex().flex_wrap().gap(px(GAP)).children(v);
+        base.child(head)
+            .child(
+                div()
+                    .id("proj-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pt(px(10.))
+                    .pb(px(24.))
+                    .flex()
+                    .flex_col()
+                    .when(!todo.is_empty(), |d| d.child(cards(todo)))
+                    .when(!done.is_empty(), |d| {
+                        d.child(section("Esportati", done.len()).mt(px(28.)).mb(px(12.)))
+                            .child(cards(done))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -495,68 +458,49 @@ fn clip_of(cx: &gpui::App, id: i64) -> Option<Clip> {
         .cloned()
 }
 
-/// Filtro: Tutti, Da esportare, Esportati, con i conteggi.
-fn seg(on: ProjFilter, counts: [usize; 3], cx: &mut Context<Root>) -> impl IntoElement {
-    let opts = [
-        (ProjFilter::All, "Tutti"),
-        (ProjFilter::ToExport, "Da esportare"),
-        (ProjFilter::Exported, "Esportati"),
-    ];
-    let mut s = div()
+/// Titolo di un gruppo col numero di progetti.
+fn section(title: &'static str, n: usize) -> gpui::Div {
+    div()
         .flex()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded_full()
-        .bg(theme::surf());
-    for ((f, label), n) in opts.into_iter().zip(counts) {
-        let sel = f == on;
-        s = s.child(
+        .flex_none()
+        .items_baseline()
+        .gap(px(12.))
+        .child(
             div()
-                .id(SharedString::from(format!("proj-f-{label}")))
-                .h(px(30.))
-                .px(px(14.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .when(sel, |d| d.bg(theme::bone()).text_color(theme::graphite()))
-                .when(!sel, |d| {
-                    d.text_color(theme::muted())
-                        .hover(|s| s.text_color(theme::bone()))
-                })
-                .child(label)
-                .child(div().opacity(0.6).child(n.to_string()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.projects.filter = Some(f);
-                    cx.notify();
-                })),
-        );
-    }
-    s
+                .font_family(theme::DISPLAY)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(18.))
+                .line_height(px(26.))
+                .child(title),
+        )
+        .when(n > 0, |d| {
+            d.child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(theme::muted())
+                    .child(n.to_string()),
+            )
+        })
 }
 
 fn new_button(cx: &mut Context<Root>) -> impl IntoElement {
     div()
         .id("proj-new")
-        .h(px(36.))
+        .h(px(40.))
         .px(px(16.))
         .rounded_full()
-        .bg(theme::bone())
-        .text_color(theme::graphite())
+        .bg(theme::raised())
         .flex()
         .items_center()
         .gap(px(8.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
+        .hover(|s| s.bg(theme::line_strong()))
         .child(
             svg()
                 .path(theme::icon("plus"))
                 .size(px(16.))
-                .text_color(theme::graphite()),
+                .text_color(theme::bone()),
         )
         .child("Nuovo progetto")
         .on_click(cx.listener(|this, _, _, cx| {
@@ -600,351 +544,300 @@ fn block(b: &Block) -> impl IntoElement {
         )
 }
 
-/// La timeline in miniatura con contenuto e durata sotto.
+/// La timeline in miniatura: con tante tracce le righe si assottigliano, così
+/// le schede restano alte uguali.
 fn strip(s: &Summary) -> impl IntoElement {
-    let mut lanes = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .p(px(5.))
-        .rounded(px(7.))
-        .bg(theme::graphite())
-        .border_1()
-        .border_color(gpui::rgba(0xffffff0a));
-    for lane in &s.lanes {
-        lanes = lanes.child(div().relative().h(px(6.)).children(lane.iter().map(block)));
+    const H: f32 = 28.0;
+    let n = s.lanes.len().clamp(1, 8) as f32;
+    let gap = if n <= 3.0 { 3.0 } else { 1.5 };
+    let h = ((H - gap * (n - 1.0)) / n).min(7.0);
+    let mut lanes = div().h(px(H)).flex().flex_col().gap(px(gap));
+    for lane in s.lanes.iter().take(8) {
+        lanes = lanes.child(
+            div()
+                .relative()
+                .flex_none()
+                .h(px(h))
+                .children(lane.iter().map(block)),
+        );
     }
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(lanes)
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .gap(px(8.))
-                .text_size(px(11.))
-                .text_color(theme::dim())
-                .child(
-                    div()
-                        .truncate()
-                        .child(contents(s.videos, s.images, s.audios)),
-                )
-                .child(
-                    div()
-                        .font_family(theme::MONO)
-                        .text_color(theme::muted())
-                        .child(fmt_duration((s.dur_us / 1000).max(0) as u64)),
-                ),
-        )
+    lanes
 }
 
-/// Stato a destra: pallino, frase e dettaglio.
-fn status(s: &Summary, now: NaiveDateTime) -> impl IntoElement {
-    // (frase, dettaglio, colore della frase, pallino pieno di questo colore o vuoto)
-    let (title, sub, color, dot): (String, String, gpui::Rgba, Option<gpui::Rgba>) =
-        if !s.missing.is_empty() {
-            let names: Vec<String> = s.missing.iter().map(|p| file_name(p)).collect();
-            (
-                if names.len() == 1 {
-                    "Manca un file".into()
-                } else {
-                    format!("Mancano {} file", names.len())
-                },
-                format!("{} non trovato", names.join(", ")),
-                theme::danger(),
-                Some(theme::danger()),
-            )
-        } else {
-            match &s.export {
-                ExportState::Never => (
-                    "Da esportare".into(),
-                    "Mai esportato".into(),
-                    theme::bone(),
-                    None,
-                ),
-                ExportState::Done { at, bytes, .. } => (
-                    "Esportato".into(),
-                    format!("{}, {}", fmt_when(local(*at), now), fmt_size(*bytes)),
-                    theme::ok(),
-                    Some(theme::ok()),
-                ),
-                ExportState::Stale { at } => (
-                    "Modificato dopo l'esportazione".into(),
-                    format!("Esportato {}", fmt_when(local(*at), now)),
-                    theme::bone(),
-                    None,
-                ),
-            }
+/// Stato dell'export in una riga, con il suo colore.
+fn status(s: &Summary, now: NaiveDateTime) -> (String, gpui::Rgba) {
+    if !s.missing.is_empty() {
+        let text = match s.missing.as_slice() {
+            [one] => format!("Manca {}", file_name(one)),
+            many => format!("Mancano {} file", many.len()),
         };
-    let stale = matches!(s.export, ExportState::Stale { .. }) && s.missing.is_empty();
-    div()
-        .w(px(172.))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .child(
-                    div()
-                        .size(px(8.))
-                        .flex_none()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(dot.unwrap_or(if stale {
-                            theme::bone()
-                        } else {
-                            theme::muted()
-                        }))
-                        .when_some(dot, |d, c| d.bg(c))
-                        // Mezzo pieno: c'è un export, ma vecchio.
-                        .when(stale, |d| {
-                            d.child(div().w(px(3.)).h_full().rounded_l_full().bg(theme::bone()))
-                        }),
-                )
-                .child(div().truncate().child(title)),
-        )
-        .child(
-            div()
-                .pl(px(15.))
-                .text_size(px(12.))
-                .text_color(theme::dim())
-                .truncate()
-                .child(sub),
-        )
+        return (text, theme::danger());
+    }
+    match &s.export {
+        ExportState::Never => ("Mai esportato".into(), theme::bone()),
+        ExportState::Done { at, bytes, .. } => (
+            format!(
+                "Esportato {}, {}",
+                fmt_when(local(*at), now),
+                fmt_size(*bytes)
+            ),
+            theme::ok(),
+        ),
+        ExportState::Stale { at } => (
+            format!("Modificato dopo l'export {}", {
+                let when = fmt_when(local(*at), now);
+                if when.starts_with("oggi") || when.starts_with("ieri") {
+                    format!("di {when}")
+                } else {
+                    format!("del {when}")
+                }
+            }),
+            theme::bone(),
+        ),
+    }
 }
 
-fn act(id: String, icon: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+/// `main`: il tasto chiaro della scheda.
+fn act(id: String, label: &'static str, main: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
-        .h(px(30.))
-        .px(px(12.))
+        .h(px(36.))
+        .px(px(16.))
+        .flex_none()
         .rounded_full()
-        .bg(theme::surf())
         .flex()
         .items_center()
-        .gap(px(7.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|s| s.border_color(theme::line_strong()))
-        .child(
-            svg()
-                .path(theme::icon(icon))
-                .size(px(14.))
-                .text_color(theme::bone()),
-        )
+        .when(main, |d| {
+            d.bg(theme::bone())
+                .text_color(theme::graphite())
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|s| s.opacity(0.9))
+        })
+        .when(!main, |d| {
+            d.bg(theme::raised())
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|s| s.bg(theme::line_strong()))
+        })
         .child(label)
 }
 
-/// Miniatura di un montaggio: le prime tre clip affiancate in una cornice.
-/// (GPUI non taglia un'immagine agli angoli tondi di chi la contiene.)
-fn montage_thumb(clips: &[PathBuf], thumbs: &Path) -> gpui::Div {
-    const PAD: f32 = 5.0;
-    const GAP: f32 = 2.0;
+/// Le prime clip affiancate in cima alla scheda. Gli angoli tondi li fa ogni
+/// immagine: GPUI non le taglia agli angoli di chi le contiene.
+fn cover(clips: &[PathBuf], thumbs: &Path, w: f32) -> gpui::Div {
+    const R: f32 = 16.0;
     let n = clips.len().clamp(1, 3);
-    let w = (THUMB_W - 2.0 * PAD - GAP * (n - 1) as f32) / n as f32;
-    let slices = clips.iter().take(3).map(|clip| {
+    let one = (w - 2.0 * (n - 1) as f32) / n as f32;
+    let slices = clips.iter().take(3).enumerate().map(|(i, clip)| {
         let file = clipping_core::index::thumb_path(thumbs, clip);
+        let (l, r) = (i == 0, i + 1 == n);
         div()
-            .w(px(w))
+            .w(px(one))
             .h_full()
             .flex_none()
             .overflow_hidden()
-            .bg(theme::surf())
+            .bg(theme::raised())
+            .when(l, |d| d.rounded_tl(px(R)))
+            .when(r, |d| d.rounded_tr(px(R)))
             .when(file.exists(), |d| {
-                d.child(img(file).size_full().object_fit(ObjectFit::Cover))
+                d.child(
+                    img(file)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .when(l, |d| d.rounded_tl(px(R)))
+                        .when(r, |d| d.rounded_tr(px(R))),
+                )
             })
     });
     div()
-        .relative()
-        .w(px(THUMB_W))
+        .w(px(w))
         .h(px(THUMB_H))
         .flex_none()
+        .relative()
         .flex()
-        .gap(px(GAP))
-        .p(px(PAD))
-        .rounded(px(12.))
-        .bg(theme::raised())
+        .gap(px(2.))
         .children(slices)
+        .when(n > 1, |d| d.child(corners(R)))
 }
 
+/// Copre gli angoli in alto col colore della pagina: un'immagine ritagliata
+/// (più clip affiancate) ha gli angoli tondi fuori dal riquadro.
+fn corners(r: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let (y, k) = (b.origin.y, px(r * 0.448));
+            for (x, dir) in [(b.origin.x, 1.0), (b.origin.x + b.size.width, -1.0)] {
+                let mut p = PathBuilder::fill();
+                p.move_to(point(x, y));
+                p.line_to(point(x + px(r) * dir, y));
+                p.cubic_bezier_to(point(x, y + px(r)), point(x + k * dir, y), point(x, y + k));
+                p.close();
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, theme::graphite());
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Scheda di un progetto: doppio clic = apri, tasto destro = menu.
 #[allow(clippy::too_many_arguments)]
-fn row(
+fn card(
     id: &ProjRef,
     clip: Option<&Clip>,
     name: &str,
     rename: Option<Entity<TextInput>>,
     s: &Summary,
-    thumbs: &std::path::Path,
+    thumbs: &Path,
+    w: f32,
     now: NaiveDateTime,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let key = id.key();
-    let group: SharedString = format!("proj-{key}").into();
     let missing = !s.missing.is_empty();
-    let base = match clip {
-        Some(c) => thumb(c, thumbs, THUMB_W, THUMB_H, 12.0),
-        None => montage_thumb(&s.clips, thumbs),
+    let own;
+    let covers = match clip {
+        Some(c) => {
+            own = [c.path.clone()];
+            &own[..]
+        }
+        None => &s.clips[..],
     };
-    let th = base.child(
-        div()
-            .absolute()
-            .right(px(6.))
-            .bottom(px(6.))
-            .px(px(5.))
-            .py(px(1.))
-            .rounded(px(4.))
-            .bg(gpui::rgba(0x000000aa))
-            .text_color(gpui::white())
-            .font_family(theme::MONO)
-            .text_size(px(10.5))
-            .child(fmt_duration((s.dur_us / 1000).max(0) as u64)),
+    let title = match rename {
+        Some(input) => div()
+            .id("proj-rename")
+            .h(px(28.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(theme::graphite())
+            .border_1()
+            .border_color(theme::bone())
+            // Il doppio clic qui sceglie una parola, non apre il progetto.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(input)
+            .into_any_element(),
+        None => div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when_some(clip, |d, c| d.child(badge(&c.game, 16.)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(16.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.to_string()),
+            )
+            .into_any_element(),
+    };
+    let dur = fmt_duration((s.dur_us / 1000).max(0) as u64);
+    let sub = format!(
+        "{}, {dur}, {}",
+        contents(s.videos, s.images, s.audios),
+        fmt_ago(local(s.modified), now)
     );
-    let name_col = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .child(match rename {
-            Some(input) => div()
-                .id("proj-rename")
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(theme::graphite())
-                .border_1()
-                .border_color(theme::line_strong())
-                // Il doppio clic qui sceglie una parola, non apre il progetto.
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(input)
-                .into_any_element(),
-            None => div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                .truncate()
-                .child(name.to_string())
-                .into_any_element(),
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .text_size(px(12.))
-                .text_color(theme::muted())
-                .map(|d| match clip {
-                    Some(c) => d
-                        .child(badge(&c.game, 14.))
-                        .child(div().truncate().child(c.game.clone())),
-                    None => d.child(match s.clips.len() {
-                        1 => "Montaggio di una clip".to_string(),
-                        n => format!("Montaggio di {n} clip"),
-                    }),
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::dim())
-                .child(format!("Modificato {}", fmt_ago(local(s.modified), now))),
-        );
+    let (state, color) = status(s, now);
+    // Con più file mancanti la riga dice quanti: qui quali.
+    let lost = (s.missing.len() > 1).then(|| {
+        let names: Vec<String> = s.missing.iter().map(|p| file_name(p)).collect();
+        SharedString::from(format!("Mancano: {}", names.join(", ")))
+    });
+    let export = match s.export {
+        ExportState::Never => "Esporta",
+        _ => "Esporta di nuovo",
+    };
     let id = id.clone();
     let (exp, open, more, dbl) = (id.clone(), id.clone(), id.clone(), id.clone());
-    // Con file mancanti l'export non parte: resta solo Apri, per toglierli.
     let acts = div()
-        .absolute()
-        .right(px(12.))
-        .top_0()
-        .bottom_0()
+        .mt(px(12.))
         .flex()
         .items_center()
-        .opacity(0.)
-        .group_hover(group.clone(), |st| st.opacity(1.))
+        .gap(px(6.))
+        .child(
+            act(format!("proj-open-{key}"), "Apri", true).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.proj_open(open.clone(), false, false, window, cx);
+                    cx.stop_propagation();
+                },
+            )),
+        )
+        // Con file mancanti l'export non parte: resta solo Apri, per toglierli.
+        .when(!missing, |d| {
+            d.child(
+                act(format!("proj-exp-{key}"), export, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.proj_open(exp.clone(), true, false, window, cx);
+                        cx.stop_propagation();
+                    },
+                )),
+            )
+        })
+        .child(div().flex_1())
         .child(
             div()
+                .id(SharedString::from(format!("proj-more-{key}")))
+                .size(px(36.))
+                .flex_none()
+                .rounded_full()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .p(px(4.))
-                .rounded_full()
-                .bg(theme::raised())
-                .when(!missing, |d| {
-                    let stale = matches!(s.export, ExportState::Stale { .. });
-                    d.child(
-                        act(
-                            format!("proj-exp-{key}"),
-                            "upload",
-                            if stale { "Esporta di nuovo" } else { "Esporta" },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.proj_open(exp.clone(), true, false, window, cx);
-                                cx.stop_propagation();
-                            },
-                        )),
-                    )
-                })
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(theme::raised()))
                 .child(
-                    act(format!("proj-open-{key}"), "edit", "Apri").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.proj_open(open.clone(), false, false, window, cx);
-                            cx.stop_propagation();
-                        },
-                    )),
+                    svg()
+                        .path(theme::icon("more"))
+                        .size(px(18.))
+                        .text_color(theme::muted()),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("proj-more-{key}")))
-                        .size(px(28.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|st| st.bg(theme::hover_strong()))
-                        .child(
-                            svg()
-                                .path(theme::icon("more"))
-                                .size(px(14.))
-                                .text_color(theme::muted()),
-                        )
-                        .tooltip(super::shell::tip("Altre azioni"))
-                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                            this.projects.menu = Some((more.clone(), ev.position()));
-                            this.projects.picker = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                ),
+                .tooltip(super::shell::tip("Altre azioni"))
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    this.projects.menu = Some((more.clone(), ev.position()));
+                    this.projects.picker = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
         );
+    let line = || div().truncate().line_height(px(20.));
     div()
-        .id(SharedString::from(format!("proj-row-{key}")))
-        .group(group)
-        .relative()
-        .flex()
-        .items_center()
-        .gap(px(20.))
-        .p(px(12.))
+        .id(SharedString::from(format!("proj-card-{key}")))
+        .w(px(w))
+        .flex_none()
         .rounded(px(16.))
-        .hover(|st| st.bg(theme::hover_strong()))
-        .child(th)
-        .child(name_col)
-        .child(strip(s))
-        .child(status(s, now))
-        .child(acts)
+        .bg(theme::surf())
+        .child(cover(covers, thumbs, w))
+        .child(
+            div()
+                .p(px(16.))
+                .pt(px(14.))
+                .flex()
+                .flex_col()
+                .child(strip(s))
+                .child(div().mt(px(8.)).child(title))
+                .child(line().text_color(theme::muted()).child(sub))
+                .child(
+                    line()
+                        .id(SharedString::from(format!("proj-state-{key}")))
+                        .text_color(color)
+                        .child(state)
+                        .when_some(lost, |d, names| {
+                            d.tooltip(move |_, cx| {
+                                cx.new(|_| super::shell::Tip(names.clone())).into()
+                            })
+                        }),
+                )
+                .child(acts),
+        )
         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
             if ev.click_count() >= 2 {
                 this.proj_open(dbl.clone(), false, false, window, cx);
@@ -1037,7 +930,7 @@ fn menu(
                 menu_row("pm-play", "tri", "Guarda la clip originale", false, true).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.projects.menu = None;
-                        this.open_player(id, false, window, cx);
+                        this.watch(id, window, cx);
                     }),
                 ),
             )
@@ -1170,9 +1063,15 @@ fn picker(cx: &mut Context<Root>) -> AnyElement {
             .child("Il progetto si salva accanto alla clip. Altre clip, immagini e audio si aggiungono poi dall'editor."),
     );
     // In alto a destra, sotto il tasto "Nuovo progetto".
-    deferred(div().absolute().top(px(130.)).right(px(22.)).child(list))
-        .with_priority(1)
-        .into_any_element()
+    deferred(
+        div()
+            .absolute()
+            .top(px(super::shell::TOP_H + 48.))
+            .right(px(super::shell::PAD))
+            .child(list),
+    )
+    .with_priority(1)
+    .into_any_element()
 }
 
 /// Nessun progetto: da dove nascono e due tasti.
@@ -1230,17 +1129,13 @@ fn empty(cx: &mut Context<Root>) -> impl IntoElement {
                     div()
                         .text_size(px(14.))
                         .text_color(theme::muted())
-                        .child("Un progetto nasce quando modifichi una clip: in libreria fai clic destro su una clip e scegli Modifica, oppure usa Nuovo progetto."),
+                        .child("Un progetto nasce quando modifichi una clip: scegli una clip e premi Modifica, oppure usa Nuovo progetto."),
                 )
                 .child(
                     div().mt(px(8.)).flex().gap(px(8.)).child(
-                        act("proj-go-lib".into(), "lib", "Apri la libreria")
-                            .h(px(34.))
-                            .px(px(13.))
-                            .text_size(px(13.))
+                        act("proj-go-lib".into(), "Vai alle clip", false)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Library;
-                                cx.notify();
+                                this.go(Page::Clips, cx);
                             })),
                     ),
                 ),
