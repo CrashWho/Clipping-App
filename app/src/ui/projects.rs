@@ -2,19 +2,24 @@
 //! timeline di ognuno in miniatura e lo stato dell'export. Apri ed Esporta
 //! passano per l'editor; elimina sposta il progetto nel Cestino.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::NaiveDateTime;
 use clipping_core::library::{Clip, display_title, fmt_ago, fmt_duration, fmt_size, fmt_when};
-use clipping_core::projects::{Block, ExportState, Summary, Swatch, contents, summarize};
+use clipping_core::montage;
+use clipping_core::projects::{
+    Block, ExportState, Summary, Swatch, contents, summarize, summarize_montage,
+};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, Window, anchored, deferred, div, img,
     prelude::FluentBuilder, px, relative, svg,
 };
 
 use super::card::thumb;
+use super::input::{InputEvent, TextInput};
 use super::shell::{Page, Root, badge};
 use super::widgets::{menu_panel, menu_row};
 use super::{Ui, theme};
@@ -35,6 +40,24 @@ pub enum ProjFilter {
     Exported,
 }
 
+/// Di chi è un progetto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProjRef {
+    Clip(i64),
+    /// Montaggio: il suo file.
+    Montage(PathBuf),
+}
+
+impl ProjRef {
+    /// Per gli id degli elementi disegnati.
+    fn key(&self) -> String {
+        match self {
+            ProjRef::Clip(id) => id.to_string(),
+            ProjRef::Montage(f) => file_name(f),
+        }
+    }
+}
+
 /// Progetto eliminato, ripristinabile finché c'è il tasto Annulla.
 struct Removed {
     file: PathBuf,
@@ -45,16 +68,18 @@ struct Removed {
 #[derive(Default)]
 pub struct ProjectsState {
     filter: Option<ProjFilter>,
-    /// (clip, riassunto) dall'ultima lettura, i più recenti prima.
-    cache: Vec<(i64, Summary)>,
+    /// Dall'ultima lettura, i più recenti prima.
+    cache: Vec<(ProjRef, Summary)>,
     read_at: Option<Instant>,
     /// Lettura in corso (una alla volta).
     reading: bool,
     /// Cambia quando la cache non vale più: una lettura partita prima si butta.
     epoch: u64,
-    menu: Option<(i64, Point<Pixels>)>,
+    menu: Option<(ProjRef, Point<Pixels>)>,
     picker: bool,
     removed: Option<Removed>,
+    /// Montaggio che si sta rinominando.
+    rename: Option<(PathBuf, Entity<TextInput>, Subscription)>,
 }
 
 impl ProjectsState {
@@ -77,12 +102,26 @@ fn local(t: SystemTime) -> NaiveDateTime {
     chrono::DateTime::<chrono::Local>::from(t).naive_local()
 }
 
-/// Rilegge i progetti delle clip in libreria.
-fn read_all(clips: &[Clip]) -> Vec<(i64, Summary)> {
-    let mut v: Vec<(i64, Summary)> = clips
+/// Rilegge i progetti delle clip in libreria e i montaggi. Come la libreria,
+/// anche quelli delle cartelle usate prima.
+fn read_all(clips: &[Clip], root: &Path) -> Vec<(ProjRef, Summary)> {
+    let mut v: Vec<(ProjRef, Summary)> = clips
         .iter()
-        .filter_map(|c| Some((c.id, summarize(&c.path)?)))
+        .filter_map(|c| Some((ProjRef::Clip(c.id), summarize(&c.path)?)))
         .collect();
+    let mut roots: Vec<&Path> = clips
+        .iter()
+        .filter_map(|c| c.path.parent()?.parent())
+        .chain([root])
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    v.extend(
+        roots
+            .into_iter()
+            .flat_map(montage::list)
+            .filter_map(|f| Some((ProjRef::Montage(f.clone()), summarize_montage(&f)?))),
+    );
     v.sort_by_key(|p| std::cmp::Reverse(p.1.modified));
     v
 }
@@ -101,9 +140,10 @@ impl Root {
         st.reading = true;
         let epoch = st.epoch;
         let clips = cx.global::<Ui>().library.snapshot();
+        let root = cx.global::<Ui>().root.clone();
         let read = cx
             .background_executor()
-            .spawn(async move { read_all(&clips) });
+            .spawn(async move { read_all(&clips, &root) });
         cx.spawn(async move |this, cx| {
             let found = read.await;
             let _ = this.update(cx, |r, cx| {
@@ -124,9 +164,86 @@ impl Root {
         .detach();
     }
 
+    pub(super) fn projects_changed(&mut self) {
+        self.projects.invalidate();
+    }
+
+    /// In quanti progetti si usano le clip `ids`, oltre al loro (che va nel
+    /// Cestino con la clip).
+    pub(super) fn projects_using(&self, ids: &[i64], cx: &gpui::App) -> usize {
+        let lib = cx.global::<Ui>().library.snapshot();
+        let paths: Vec<&Path> = lib
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| c.path.as_path())
+            .collect();
+        self.projects
+            .cache
+            .iter()
+            .filter(|(who, _)| !matches!(who, ProjRef::Clip(id) if ids.contains(id)))
+            .filter(|(_, s)| s.files.iter().any(|f| paths.contains(&f.as_path())))
+            .count()
+    }
+
+    fn proj_rename(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects.menu = None;
+        let Some(title) = self
+            .projects
+            .cache
+            .iter()
+            .find(|(_, s)| s.file == file)
+            .and_then(|(_, s)| s.title.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let mut t = TextInput::new("Nome del montaggio", cx);
+            t.set_text(&title, cx);
+            t
+        });
+        let target = file.clone();
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Changed => return,
+                    InputEvent::Cancel => {}
+                    InputEvent::Submit => {
+                        let name = input.read(cx).text().trim().to_string();
+                        if !name.is_empty()
+                            && name != title
+                            && let Err(e) =
+                                montage::patch(&target, |p| p.title = Some(name.clone()))
+                        {
+                            this.show_error(format!("Montaggio non rinominato: {e}"), cx);
+                        }
+                        // Subito, senza aspettare la prossima lettura.
+                        if !name.is_empty()
+                            && let Some((_, s)) = this
+                                .projects
+                                .cache
+                                .iter_mut()
+                                .find(|(_, s)| s.file == target)
+                        {
+                            s.title = Some(name);
+                        }
+                        this.projects.invalidate();
+                    }
+                }
+                this.projects.rename = None;
+                window.focus(&this.focus);
+                cx.notify();
+            },
+        );
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.projects.rename = Some((file, input, sub));
+        cx.notify();
+    }
+
     fn proj_open(
         &mut self,
-        id: i64,
+        id: ProjRef,
         export: bool,
         upload: bool,
         window: &mut Window,
@@ -134,24 +251,30 @@ impl Root {
     ) {
         self.projects.menu = None;
         self.projects.picker = false;
-        self.open_editor(id, window, cx);
+        self.projects.rename = None;
+        match id {
+            ProjRef::Clip(id) => self.open_editor(id, window, cx),
+            ProjRef::Montage(file) => self.open_montage(file, window, cx),
+        }
         if export && self.editor.is_some() {
             self.start_export(upload, cx);
         }
     }
 
-    fn proj_delete(&mut self, id: i64, cx: &mut Context<Self>) {
+    fn proj_delete(&mut self, id: &ProjRef, cx: &mut Context<Self>) {
         self.projects.menu = None;
-        let Some((_, s)) = self.projects.cache.iter().find(|(c, _)| *c == id) else {
+        let Some((_, s)) = self.projects.cache.iter().find(|(c, _)| c == id) else {
             return;
         };
         let file = s.file.clone();
         let Ok(data) = std::fs::read(&file) else {
             return;
         };
-        let name = clip_of(cx, id)
-            .map(|c| display_title(&c))
-            .unwrap_or_default();
+        let name = match id {
+            ProjRef::Clip(id) => clip_of(cx, *id).map(|c| display_title(&c)),
+            ProjRef::Montage(_) => s.title.clone(),
+        }
+        .unwrap_or_default();
         if !crate::library::move_to_trash(&file) {
             self.show_error(
                 "Non ho spostato il progetto nel Cestino: il file è aperto in un altro programma."
@@ -260,15 +383,34 @@ impl Root {
                 ProjFilter::Exported => !to_export(s),
             })
             .filter_map(|(id, s)| {
-                let clip = all.iter().find(|c| c.id == *id)?;
-                let name = display_title(clip);
+                let clip = match id {
+                    ProjRef::Clip(id) => Some(all.iter().find(|c| c.id == *id)?),
+                    ProjRef::Montage(_) => None,
+                };
+                let name = match clip {
+                    Some(c) => display_title(c),
+                    None => s.title.clone()?,
+                };
+                // Un montaggio si trova anche dal gioco delle sue clip.
+                let games = clip.map(|c| vec![c.game.as_str()]).unwrap_or_else(|| {
+                    s.clips
+                        .iter()
+                        .filter_map(|p| Some(all.iter().find(|c| c.path == *p)?.game.as_str()))
+                        .collect()
+                });
                 if !search.is_empty()
                     && !name.to_lowercase().contains(&search)
-                    && !clip.game.to_lowercase().contains(&search)
+                    && !games.iter().any(|g| g.to_lowercase().contains(&search))
                 {
                     return None;
                 }
-                Some(row(clip, &name, s, &thumbs, now, cx))
+                let rename = self
+                    .projects
+                    .rename
+                    .as_ref()
+                    .filter(|(f, ..)| *f == s.file)
+                    .map(|(_, input, _)| input.clone());
+                Some(row(id, clip, &name, rename, s, &thumbs, now, cx))
             })
             .collect();
 
@@ -320,9 +462,9 @@ impl Root {
         if self.page != Page::Projects {
             return None;
         }
-        if let Some((id, at)) = self.projects.menu {
+        if let Some((id, at)) = self.projects.menu.clone() {
             return Some(menu(
-                id,
+                &id,
                 at,
                 self.projects
                     .cache
@@ -599,18 +741,57 @@ fn act(id: String, icon: &'static str, label: &'static str) -> gpui::Stateful<gp
         .child(label)
 }
 
+/// Miniatura di un montaggio: le prime tre clip affiancate in una cornice.
+/// (GPUI non taglia un'immagine agli angoli tondi di chi la contiene.)
+fn montage_thumb(clips: &[PathBuf], thumbs: &Path) -> gpui::Div {
+    const PAD: f32 = 5.0;
+    const GAP: f32 = 2.0;
+    let n = clips.len().clamp(1, 3);
+    let w = (THUMB_W - 2.0 * PAD - GAP * (n - 1) as f32) / n as f32;
+    let slices = clips.iter().take(3).map(|clip| {
+        let file = clipping_core::index::thumb_path(thumbs, clip);
+        div()
+            .w(px(w))
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(theme::surf())
+            .when(file.exists(), |d| {
+                d.child(img(file).size_full().object_fit(ObjectFit::Cover))
+            })
+    });
+    div()
+        .relative()
+        .w(px(THUMB_W))
+        .h(px(THUMB_H))
+        .flex_none()
+        .flex()
+        .gap(px(GAP))
+        .p(px(PAD))
+        .rounded(px(12.))
+        .bg(theme::raised())
+        .children(slices)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row(
-    clip: &Clip,
+    id: &ProjRef,
+    clip: Option<&Clip>,
     name: &str,
+    rename: Option<Entity<TextInput>>,
     s: &Summary,
     thumbs: &std::path::Path,
     now: NaiveDateTime,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    let id = clip.id;
-    let group: SharedString = format!("proj-{id}").into();
+    let key = id.key();
+    let group: SharedString = format!("proj-{key}").into();
     let missing = !s.missing.is_empty();
-    let th = thumb(clip, thumbs, THUMB_W, THUMB_H, 12.0).child(
+    let base = match clip {
+        Some(c) => thumb(c, thumbs, THUMB_W, THUMB_H, 12.0),
+        None => montage_thumb(&s.clips, thumbs),
+    };
+    let th = base.child(
         div()
             .absolute()
             .right(px(6.))
@@ -630,13 +811,28 @@ fn row(
         .flex()
         .flex_col()
         .gap(px(3.))
-        .child(
-            div()
+        .child(match rename {
+            Some(input) => div()
+                .id("proj-rename")
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .bg(theme::graphite())
+                .border_1()
+                .border_color(theme::line_strong())
+                // Il doppio clic qui sceglie una parola, non apre il progetto.
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(input)
+                .into_any_element(),
+            None => div()
                 .text_size(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .truncate()
-                .child(name.to_string()),
-        )
+                .child(name.to_string())
+                .into_any_element(),
+        })
         .child(
             div()
                 .flex()
@@ -644,8 +840,15 @@ fn row(
                 .gap(px(7.))
                 .text_size(px(12.))
                 .text_color(theme::muted())
-                .child(badge(&clip.game, 14.))
-                .child(div().truncate().child(clip.game.clone())),
+                .map(|d| match clip {
+                    Some(c) => d
+                        .child(badge(&c.game, 14.))
+                        .child(div().truncate().child(c.game.clone())),
+                    None => d.child(match s.clips.len() {
+                        1 => "Montaggio di una clip".to_string(),
+                        n => format!("Montaggio di {n} clip"),
+                    }),
+                }),
         )
         .child(
             div()
@@ -653,6 +856,8 @@ fn row(
                 .text_color(theme::dim())
                 .child(format!("Modificato {}", fmt_ago(local(s.modified), now))),
         );
+    let id = id.clone();
+    let (exp, open, more, dbl) = (id.clone(), id.clone(), id.clone(), id.clone());
     // Con file mancanti l'export non parte: resta solo Apri, per toglierli.
     let acts = div()
         .absolute()
@@ -675,29 +880,29 @@ fn row(
                     let stale = matches!(s.export, ExportState::Stale { .. });
                     d.child(
                         act(
-                            format!("proj-exp-{id}"),
+                            format!("proj-exp-{key}"),
                             "upload",
                             if stale { "Esporta di nuovo" } else { "Esporta" },
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.proj_open(id, true, false, window, cx);
+                                this.proj_open(exp.clone(), true, false, window, cx);
                                 cx.stop_propagation();
                             },
                         )),
                     )
                 })
                 .child(
-                    act(format!("proj-open-{id}"), "edit", "Apri").on_click(cx.listener(
+                    act(format!("proj-open-{key}"), "edit", "Apri").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            this.proj_open(id, false, false, window, cx);
+                            this.proj_open(open.clone(), false, false, window, cx);
                             cx.stop_propagation();
                         },
                     )),
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("proj-more-{id}")))
+                        .id(SharedString::from(format!("proj-more-{key}")))
                         .size(px(28.))
                         .rounded_full()
                         .flex()
@@ -713,7 +918,7 @@ fn row(
                         )
                         .tooltip(super::shell::tip("Altre azioni"))
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                            this.projects.menu = Some((id, ev.position()));
+                            this.projects.menu = Some((more.clone(), ev.position()));
                             this.projects.picker = false;
                             cx.stop_propagation();
                             cx.notify();
@@ -721,7 +926,7 @@ fn row(
                 ),
         );
     div()
-        .id(("proj", id as u64))
+        .id(SharedString::from(format!("proj-row-{key}")))
         .group(group)
         .relative()
         .flex()
@@ -737,13 +942,13 @@ fn row(
         .child(acts)
         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
             if ev.click_count() >= 2 {
-                this.proj_open(id, false, false, window, cx);
+                this.proj_open(dbl.clone(), false, false, window, cx);
             }
         }))
         .on_mouse_down(
             gpui::MouseButton::Right,
             cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                this.projects.menu = Some((id, ev.position));
+                this.projects.menu = Some((id.clone(), ev.position));
                 this.projects.picker = false;
                 cx.notify();
             }),
@@ -755,46 +960,75 @@ fn sep() -> impl IntoElement {
     div().h(px(1.)).mx(px(2.)).my(px(4.)).bg(theme::line())
 }
 
-fn menu(id: i64, at: Point<Pixels>, s: Option<&Summary>, cx: &mut Context<Root>) -> AnyElement {
+fn menu(
+    id: &ProjRef,
+    at: Point<Pixels>,
+    s: Option<&Summary>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
     let can_export = s.is_some_and(|s| s.missing.is_empty());
     let ready = cx.global::<Ui>().fireshare_ready;
-    let clip = clip_of(cx, id);
-    let path = clip.as_ref().map(|c| c.path.clone());
-    let list =
-        menu_panel("proj-menu")
-            .w(px(250.))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.projects.menu = None;
-                cx.notify();
-            }))
-            .child(
-                menu_row("pm-open", "edit", "Apri nell'editor", false, true).on_click(cx.listener(
-                    move |this, _, window, cx| this.proj_open(id, false, false, window, cx),
+    let clip = match id {
+        ProjRef::Clip(id) => clip_of(cx, *id),
+        ProjRef::Montage(_) => None,
+    };
+    let montage = match id {
+        ProjRef::Montage(f) => Some(f.clone()),
+        ProjRef::Clip(_) => None,
+    };
+    let clip_id = clip.as_ref().map(|c| c.id);
+    // Di un montaggio si apre la cartella dell'ultimo export, o del progetto.
+    let path = match (&clip, s) {
+        (Some(c), _) => Some(c.path.clone()),
+        (None, Some(s)) => Some(match &s.export {
+            ExportState::Done { file, .. } => file.clone(),
+            _ => s.file.clone(),
+        }),
+        _ => None,
+    };
+    let (open, exp, up, del) = (id.clone(), id.clone(), id.clone(), id.clone());
+    let list = menu_panel("proj-menu")
+        .w(px(250.))
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.projects.menu = None;
+            cx.notify();
+        }))
+        .child(
+            menu_row("pm-open", "edit", "Apri nell'editor", false, true).on_click(cx.listener(
+                move |this, _, window, cx| this.proj_open(open.clone(), false, false, window, cx),
+            )),
+        )
+        .child(
+            menu_row("pm-exp", "upload", "Esporta", false, can_export).when(can_export, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.proj_open(exp.clone(), true, false, window, cx)
+                }))
+            }),
+        )
+        .child(
+            menu_row(
+                "pm-exp-up",
+                "cloud",
+                "Esporta e carica",
+                false,
+                can_export && ready,
+            )
+            .when(can_export && ready, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.proj_open(up.clone(), true, true, window, cx)
+                }))
+            }),
+        )
+        .child(sep())
+        .when_some(montage, |d, file| {
+            d.child(
+                menu_row("pm-ren", "rename", "Rinomina", false, true).on_click(cx.listener(
+                    move |this, _, window, cx| this.proj_rename(file.clone(), window, cx),
                 )),
             )
-            .child(
-                menu_row("pm-exp", "upload", "Esporta", false, can_export).when(can_export, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        this.proj_open(id, true, false, window, cx)
-                    }))
-                }),
-            )
-            .child(
-                menu_row(
-                    "pm-exp-up",
-                    "cloud",
-                    "Esporta e carica",
-                    false,
-                    can_export && ready,
-                )
-                .when(can_export && ready, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        this.proj_open(id, true, true, window, cx)
-                    }))
-                }),
-            )
-            .child(sep())
-            .child(
+        })
+        .when_some(clip_id, |d, id| {
+            d.child(
                 menu_row("pm-play", "tri", "Guarda la clip originale", false, true).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.projects.menu = None;
@@ -802,27 +1036,28 @@ fn menu(id: i64, at: Point<Pixels>, s: Option<&Summary>, cx: &mut Context<Root>)
                     }),
                 ),
             )
-            .child(
-                menu_row(
-                    "pm-folder",
-                    "folder",
-                    "Apri cartella",
-                    false,
-                    path.is_some(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = &path {
-                        shell_ops::reveal(p);
-                    }
-                    this.projects.menu = None;
-                    cx.notify();
-                })),
+        })
+        .child(
+            menu_row(
+                "pm-folder",
+                "folder",
+                "Apri cartella",
+                false,
+                path.is_some(),
             )
-            .child(sep())
-            .child(
-                menu_row("pm-del", "trash", "Elimina progetto", true, true)
-                    .on_click(cx.listener(move |this, _, _, cx| this.proj_delete(id, cx))),
-            );
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(p) = &path {
+                    shell_ops::reveal(p);
+                }
+                this.projects.menu = None;
+                cx.notify();
+            })),
+        )
+        .child(sep())
+        .child(
+            menu_row("pm-del", "trash", "Elimina progetto", true, true)
+                .on_click(cx.listener(move |this, _, _, cx| this.proj_delete(&del, cx))),
+        );
     deferred(
         anchored()
             .position(at)
@@ -914,7 +1149,7 @@ fn picker(cx: &mut Context<Root>) -> AnyElement {
                         .child(fmt_duration(c.duration_ms)),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.proj_open(id, false, false, window, cx)
+                    this.proj_open(ProjRef::Clip(id), false, false, window, cx)
                 })),
         );
     }

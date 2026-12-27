@@ -1,3 +1,3 @@
 # Versione mostrata: <serie> e numero di build CI da cui parte la serie.
-# Nuova parte: serie nuova e base = numero della build precedente.
-0.5 90
+# Nuova parte: serie nuova e base = numero della sua prima build (diventa .0).
+1.0 207

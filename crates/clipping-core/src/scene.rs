@@ -204,6 +204,7 @@ pub fn audio_items(p: &Project) -> Vec<(&Item, f32, usize)> {
         .filter(|t| !t.muted)
         .flat_map(|t| {
             t.items.iter().filter_map(move |i| match &i.source {
+                _ if i.speed_mute && !i.normal() => None,
                 Source::Audio { stream, .. } => Some((i, t.volume, *stream)),
                 Source::Video { audio: true, .. } => Some((i, t.volume, 0)),
                 _ => None,

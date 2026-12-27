@@ -15,6 +15,7 @@ use clipping_audio::AudioOut;
 use clipping_core::playback::{MIX_RATE, frames_before, us_to_frame};
 use clipping_core::project::{Item, Project, Source, TextStyle, TrackKind};
 use clipping_core::scene::{audio_items, mix_at, scene_at};
+use clipping_core::stretch::Stretch;
 use clipping_gfx::{Compositor, DrawLayer};
 use clipping_media::{AudioPick, Reader, Sample};
 
@@ -288,6 +289,18 @@ pub(super) struct ASrc {
     /// Tempo nel file del primo campione di `buf`.
     buf_at: i64,
     eof: bool,
+    /// Elemento a velocità diversa da 1.
+    slow: Option<Slow>,
+}
+
+/// Tratto in corso di un elemento rallentato o accelerato.
+struct Slow {
+    stretch: Stretch,
+    speed: f32,
+    /// Tempo nel file del prossimo campione da dare.
+    next: f64,
+    /// Tempo nel file del prossimo campione da leggere.
+    read_at: f64,
 }
 
 fn frames_of(us: i64) -> usize {
@@ -302,7 +315,40 @@ impl ASrc {
             buf: VecDeque::new(),
             buf_at: 0,
             eof: false,
+            slow: None,
         }
+    }
+
+    /// Audio dell'elemento `it` dal tempo `from` del file: `n` frame stereo
+    /// alla sua velocità, col tono di prima.
+    pub(super) fn fill_item(&mut self, it: &Item, from: i64, n: usize) -> Vec<f32> {
+        let path = it.source.path();
+        if it.normal() {
+            self.slow = None;
+            return self.fill(path, from, n);
+        }
+        let step = 1e6 / MIX_RATE as f64;
+        // Testina spostata, o velocità nuova: si ricomincia da lì.
+        let mut s = self
+            .slow
+            .take()
+            .filter(|s| s.speed == it.speed && (s.next - from as f64).abs() < 20_000.0)
+            .unwrap_or_else(|| Slow {
+                stretch: Stretch::new(it.speed),
+                speed: it.speed,
+                next: from as f64,
+                read_at: from as f64,
+            });
+        let mut at = s.read_at;
+        let out = s.stretch.take(n, |k| {
+            let pcm = self.fill(path, at.round() as i64, k);
+            at += k as f64 * step;
+            pcm
+        });
+        s.read_at = at;
+        s.next += n as f64 * step * f64::from(it.speed);
+        self.slow = Some(s);
+        out
     }
 
     /// Solo la traccia audio che serve: niente video, niente device D3D11.
@@ -716,11 +762,9 @@ fn worker(
                         Source::Audio { stream, .. } => *stream,
                         _ => 0,
                     };
-                    asrc.entry(it.id).or_insert_with(|| ASrc::new(stream)).fill(
-                        it.source.path(),
-                        at,
-                        len,
-                    )
+                    asrc.entry(it.id)
+                        .or_insert_with(|| ASrc::new(stream))
+                        .fill_item(it, at, len)
                 });
                 a.push(&mix);
                 audio_pos += CHUNK_US;

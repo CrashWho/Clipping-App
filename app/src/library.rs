@@ -27,6 +27,8 @@ pub enum Job {
     /// Riallinea sempre (apertura finestra, cambio cartella).
     Refresh(PathBuf),
     Add(PathBuf),
+    /// Come `Add`, con un titolo (export di un montaggio).
+    AddTitled(PathBuf, String),
     SetTitle(i64, Option<String>),
     Delete(i64),
     /// Link Fireshare, o `None` se la clip non c'è più su Fireshare.
@@ -647,6 +649,12 @@ impl Worker {
             Job::Flush(done) => {
                 let _ = done.send(());
             }
+            Job::AddTitled(path, title) => {
+                self.handle(Job::Add(path.clone()))?;
+                if let Some(id) = self.index.id_of(&path).map_err(db_err)? {
+                    self.handle(Job::SetTitle(id, Some(title)))?;
+                }
+            }
             Job::Add(path) => {
                 self.failed.remove(&path);
                 let game = path
@@ -1108,6 +1116,17 @@ mod tests {
         assert!(svc.snapshot().is_empty());
         assert!(!p.exists());
         assert!(!project.exists(), "il progetto va nel Cestino con la clip");
+    }
+
+    #[test]
+    fn exported_montage_gets_its_name() {
+        let (svc, rx, root) = service("titled", true);
+        let p = put(&root, "Montaggi", "Clutch.mp4");
+        svc.send(Job::AddTitled(p.clone(), "Clutch".into()));
+        settle(&rx);
+        let snap = svc.snapshot();
+        assert_eq!(snap[0].title.as_deref(), Some("Clutch"));
+        assert_eq!(snap[0].game, "Montaggi");
     }
 
     #[test]

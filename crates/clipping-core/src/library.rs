@@ -110,6 +110,20 @@ pub fn display_title(c: &Clip) -> String {
     }
 }
 
+/// Nome di una clip fra altre dello stesso gioco: il titolo, o gioco e ora.
+pub fn clip_label(c: &Clip, now: NaiveDateTime) -> String {
+    if c.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        return display_title(c);
+    }
+    let when = fmt_when(c.created, now);
+    let hm = c.created.format("%H:%M");
+    if when.contains(':') {
+        format!("{}, {when}", c.game)
+    } else {
+        format!("{}, {when} {hm}", c.game)
+    }
+}
+
 pub fn fmt_duration(ms: u64) -> String {
     let s = (ms + 500) / 1000;
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
