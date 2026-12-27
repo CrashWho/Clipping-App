@@ -34,6 +34,8 @@ pub(super) struct ClipsView {
     pub grid: bool,
     /// Griglia aperta dalla ricerca: si chiude svuotandola.
     pub from_search: bool,
+    /// La ricerca è partita dalla Home: svuotandola si torna lì.
+    pub from_home: bool,
     /// Clip mostrate, nell'ordine: per frecce e Maiusc+clic.
     pub nav: Vec<i64>,
     /// Righe della griglia; nella striscia una sola.
@@ -44,6 +46,7 @@ pub(super) struct ClipsView {
     pub follow: bool,
     pub strip_scroll: ScrollHandle,
     pub grid_scroll: ScrollHandle,
+    pub home_scroll: ScrollHandle,
 }
 
 impl Default for ClipsView {
@@ -56,12 +59,14 @@ impl Default for ClipsView {
             sort: Sort::Newest,
             grid: false,
             from_search: false,
+            from_home: false,
             nav: Vec::new(),
             rows: Vec::new(),
             shown: None,
             follow: false,
             strip_scroll: ScrollHandle::new(),
             grid_scroll: ScrollHandle::new(),
+            home_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -80,9 +85,20 @@ pub(super) fn follow(at: f32, view: f32, total: f32, start: f32, len: f32) -> f3
 }
 
 impl Root {
-    /// Pagina Clip con una clip in grande.
+    /// Pagine dove i tasti agiscono sulla clip in primo piano.
+    pub(super) fn on_clips(&self) -> bool {
+        matches!(self.page, Page::Home | Page::Clips)
+    }
+
+    /// Una clip in grande, nella Home o nella pagina Clip.
     pub(super) fn on_stage(&self) -> bool {
-        self.page == Page::Clips && !self.clips.grid
+        self.page == Page::Home || (self.page == Page::Clips && !self.clips.grid)
+    }
+
+    /// Tutte in griglia, anche partendo dalla Home.
+    pub(super) fn open_grid(&mut self) {
+        self.page = Page::Clips;
+        self.clips.grid = true;
     }
 
     /// Le clip da mostrare, filtrate e in ordine.
@@ -93,7 +109,13 @@ impl Root {
             List::Favorites => Filter::Favorites,
             List::Uploaded => Filter::Uploaded,
         };
-        let mut out = query(all, &filter, &self.search_text(cx), v.sort);
+        // La Home parte sempre dall'ultima clip.
+        let sort = if self.page == Page::Home {
+            Sort::Newest
+        } else {
+            v.sort
+        };
+        let mut out = query(all, &filter, &self.search_text(cx), sort);
         let expiring = v.grid && v.expiring;
         out.retain(|c| {
             v.game.as_ref().is_none_or(|g| *g == c.game)
@@ -114,12 +136,31 @@ impl Root {
         self.go(Page::Clips, cx);
     }
 
+    /// Home, sull'ultima clip. Lascia perdere ricerca ed elenco scelti prima.
+    pub(super) fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.search.update(cx, |t, cx| t.replace_text("", cx));
+        self.selected = None;
+        self.anchor = None;
+        self.reset_marks();
+        self.home_view();
+        self.go(Page::Home, cx);
+    }
+
+    fn home_view(&mut self) {
+        self.clips.list = List::All;
+        self.clips.expiring = false;
+        self.clips.grid = false;
+        self.clips.from_search = false;
+        self.clips.follow = true;
+    }
+
     /// Clip in grande, con la striscia sotto.
     pub(super) fn show_stage(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_multi(cx);
         self.selected = Some(id);
         self.anchor = Some(id);
         self.clips.grid = false;
+        self.clips.from_home = false;
         self.clips.follow = true;
         self.page = Page::Clips;
         self.focus.focus(window);
@@ -127,8 +168,9 @@ impl Root {
     }
 
     pub(super) fn show_grid(&mut self, cx: &mut Context<Self>) {
-        self.clips.grid = true;
+        self.open_grid();
         self.clips.from_search = false;
+        self.clips.from_home = false;
         self.clips.follow = true;
         cx.notify();
     }
@@ -139,11 +181,18 @@ impl Root {
         let empty = self.search_text(cx).trim().is_empty();
         if empty && self.clips.from_search {
             // Con più clip scelte si resta in griglia: lì si vede quali.
+            if self.clips.from_home && self.clips.grid && !self.many() {
+                self.home_view();
+                self.go(Page::Home, cx);
+            }
             self.clips.grid = self.many();
             self.clips.from_search = false;
+            self.clips.from_home = false;
         } else if !empty && !matches!(self.page, Page::Projects | Page::Editor) {
             if self.page != Page::Clips {
+                let home = self.page == Page::Home;
                 self.go(Page::Clips, cx);
+                self.clips.from_home = home;
             }
             if !self.clips.grid {
                 self.clips.grid = true;
@@ -156,7 +205,7 @@ impl Root {
 
     /// Clip dopo una freccia.
     pub(super) fn step(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        if self.page != Page::Clips
+        if !self.on_clips()
             || self.menu.is_some()
             || self.props.is_some()
             || self.upload_dlg.is_some()

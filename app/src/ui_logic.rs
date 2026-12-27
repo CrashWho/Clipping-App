@@ -161,6 +161,25 @@ pub fn stage_size(width: f32, height: f32) -> Stage {
     }
 }
 
+/// Home: video, spazio e larghezza dell'elenco accanto. `below` = altezza di
+/// tutto quello che sta sotto il video.
+pub fn home_size(width: f32, height: f32, below: f32) -> Stage {
+    let (side, gap) = if width < 1040.0 {
+        (320.0, 20.0)
+    } else {
+        (348.0, 28.0)
+    };
+    let w = (width - gap - side)
+        .min((height - below) * 16.0 / 9.0)
+        .clamp(320.0, STAGE_MAX)
+        .floor();
+    Stage {
+        video: (w, (w * 9.0 / 16.0).round()),
+        side: (width - gap - w).min(520.0),
+        gap,
+    }
+}
+
 /// Tempo del player: "0:20", "1:02:03".
 pub fn clock(us: i64) -> String {
     fmt_duration((us.max(0) / 1000) as u64)
@@ -944,6 +963,20 @@ mod tests {
         assert!(s.side >= 250.0);
         // Finestra enorme: il video non si ingrandisce oltre il limite.
         assert_eq!(stage_size(3000.0, 2000.0).video.0, 1440.0);
+    }
+
+    #[test]
+    fn home_leaves_room_for_the_list_and_what_is_below() {
+        let s = home_size(1216.0, 728.0, 240.0);
+        assert_eq!(s.video, (840.0, 473.0));
+        assert_eq!(s.side, 348.0);
+        // Finestra bassa: il video si stringe, sotto resta tutto.
+        let s = home_size(896.0, 528.0, 240.0);
+        assert!(s.video.1 + 240.0 <= 528.0);
+        assert!(s.side >= 320.0);
+        // Finestra enorme: né video sgranato né elenco sperduto.
+        let s = home_size(3000.0, 2000.0, 240.0);
+        assert_eq!((s.video.0, s.side), (1440.0, 520.0));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use clipping_core::montage::{self, Piece};
 use clipping_core::project::{Project, project_path};
 
 use super::menu::LIB_KEYS;
-use super::shell::{Page, Root};
+use super::shell::Root;
 use super::{Ui, theme};
 use crate::ui_logic::{id_range, toggle_id};
 
@@ -66,7 +66,7 @@ impl Root {
         }
         if self.many() {
             // Più clip si vedono e si scelgono meglio in griglia.
-            self.clips.grid = true;
+            self.open_grid();
             self.selection_hint(cx);
         }
         cx.notify();
@@ -80,7 +80,7 @@ impl Root {
         }
         self.selected = Some(id);
         self.anchor = Some(id);
-        self.clips.grid = true;
+        self.open_grid();
         self.clips.follow = true;
         self.selection_hint(cx);
         cx.notify();
@@ -151,7 +151,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.page != Page::Clips
+        if !self.on_clips()
             || self.upload_dlg.is_some()
             || self.props.is_some()
             || self.rename.is_some()
