@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use clipping_capture::Frame;
 use clipping_core::config::{Codec, EncoderDevice};
+use clipping_core::export::Plan;
 use clipping_core::playback::{MIX_RATE, us_to_frame};
 use clipping_core::project::{Project, Source};
 use clipping_core::scene::{LayerSrc, audio_items, mix_at, scene_at};
@@ -29,6 +30,28 @@ use super::text;
 const AUDIO_BLOCK: usize = 1024;
 /// Le sorgenti audio finite da più di così si chiudono.
 const AUDIO_KEEP_US: i64 = 1_000_000;
+
+/// Come scrivere il file: misure, fps, codec e bitrate scelti.
+#[derive(Debug, Clone, Copy)]
+pub struct Output {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: Codec,
+    pub mbps: u32,
+}
+
+impl From<Plan> for Output {
+    fn from(p: Plan) -> Self {
+        Output {
+            width: p.width,
+            height: p.height,
+            fps: p.fps,
+            codec: p.codec,
+            mbps: p.mbps,
+        }
+    }
+}
 
 pub struct ExportJob {
     pub out: PathBuf,
@@ -72,8 +95,7 @@ impl ExportJob {
     pub fn start(
         p: Project,
         out: PathBuf,
-        codec: Codec,
-        mbps: u32,
+        to: Output,
         upload: bool,
         montage: Option<(PathBuf, String)>,
     ) -> Option<Arc<ExportJob>> {
@@ -97,7 +119,7 @@ impl ExportJob {
                 // Nome vero solo a file finito: la libreria non vede mai un
                 // export a metà.
                 let tmp = clipping_core::fsutil::tmp_of(&o);
-                let done = run(&p, &tmp, codec, mbps, &pr, &ca)
+                let done = run(&p, &tmp, to, &pr, &ca)
                     .and_then(|()| Ok(std::fs::rename(&tmp, &o)?))
                     .inspect_err(|_| {
                         let _ = std::fs::remove_file(&tmp);
@@ -237,28 +259,31 @@ impl Dec {
 fn run(
     p: &Project,
     out: &Path,
-    codec: Codec,
-    mbps: u32,
+    to: Output,
     progress: &AtomicI64,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let (w, h) = ((p.width & !1).max(2), (p.height & !1).max(2));
-    let fps = i64::from(p.fps.max(1));
+    let (w, h) = ((to.width & !1).max(2), (to.height & !1).max(2));
+    let rate = to.fps.max(1);
+    let fps = i64::from(rate);
+    // Export ingrandito: i titoli si disegnano già grandi, non sgranati.
+    // Oltre il doppio le righe lunghe andrebbero a capo prima.
+    let text_k = (h as f32 / p.height.max(1) as f32).clamp(1.0, 2.0);
     #[cfg(windows)]
     let device = create_device()?;
     #[cfg(windows)]
     let mut comp = Compositor::new(&device, (p.width.max(1), p.height.max(1)), (w, h))?;
     #[cfg(not(windows))]
     let mut comp = Compositor::create((p.width.max(1), p.height.max(1)), (w, h))?;
-    let kbps = mbps.max(1) * 1000;
+    let kbps = to.mbps.max(1) * 1000;
     #[cfg(windows)]
     let gpu = &device;
     #[cfg(not(windows))]
     let gpu = None;
-    let mut enc = VideoEncoder::new(gpu, w, h, p.fps.max(1), codec, kbps, EncoderDevice::Gpu)
+    let mut enc = VideoEncoder::new(gpu, w, h, rate, to.codec, kbps, EncoderDevice::Gpu)
         .or_else(|e| {
             crate::log_msg(&format!("export: nessun encoder GPU ({e:#}), provo la CPU"));
-            VideoEncoder::new(gpu, w, h, p.fps.max(1), codec, kbps, EncoderDevice::Cpu)
+            VideoEncoder::new(gpu, w, h, rate, to.codec, kbps, EncoderDevice::Cpu)
         })
         .context("encoder video")?;
     // Linux: il frame composto torna in memoria e l'encoder lo ricarica
@@ -327,7 +352,7 @@ fn run(
                     if let (Source::Text { style, .. }, Entry::Vacant(e)) =
                         (&it.source, tex.entry(it.id))
                     {
-                        let (tw, th, bgra) = text::render(style, 1.0).context("titolo")?;
+                        let (tw, th, bgra) = text::render(style, text_k).context("titolo")?;
                         comp.upload(it.id, tw, th, &bgra)?;
                         e.insert((tw, th));
                     }
@@ -471,11 +496,20 @@ mod tests {
 
     /// Esporta `p` e guarda cosa c'è nel file.
     fn export(p: &Project, out: &Path) -> Seen {
+        export_to(p, out, p.width, p.height, p.fps)
+    }
+
+    fn export_to(p: &Project, out: &Path, width: u32, height: u32, fps: u32) -> Seen {
         run(
             p,
             out,
-            Codec::H264,
-            8,
+            Output {
+                width,
+                height,
+                fps,
+                codec: Codec::H264,
+                mbps: 8,
+            },
             &AtomicI64::new(0),
             &AtomicBool::new(false),
         )
@@ -537,6 +571,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    #[ignore = "servono ffmpeg e una GPU"]
+    fn other_size_and_fps_keep_sync() {
+        let d = dir("size");
+        let src = clip(&d, "a.mp4", "320x180", 60, 1);
+        let p = Project::from_clip(&src, 320, 180, 60, 4 * S, 1);
+        for (w, h, fps) in [(640, 360, 60), (160, 90, 60), (640, 360, 30)] {
+            let seen = export_to(&p, &d.join("out.mp4"), w, h, fps);
+            assert_eq!(seen.size, (w, h));
+            assert!((seen.frames as i64 - 4 * i64::from(fps)).abs() <= 1);
+            assert_eq!((seen.flash.len(), seen.loud.len()), (1, 1));
+            assert!((seen.flash[0] - S).abs() < 50_000, "{:?}", seen.flash);
+            assert!((seen.loud[0] - S).abs() < 50_000, "{:?}", seen.loud);
+            assert!((seen.dur_us - 4 * S).abs() < 60_000);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

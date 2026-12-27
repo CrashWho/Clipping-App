@@ -20,7 +20,7 @@ use crate::ui_logic::{grid_step, id_range, toggle_id};
 actions!(library, [SelLeft, SelRight, SelUp, SelDown, MakeMontage]);
 
 /// Come le altre scorciatoie della libreria: fuori dai campi di testo.
-const KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor";
+const KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor && !ExportSetup";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([

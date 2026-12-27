@@ -19,6 +19,7 @@ use crate::upload::UploadService;
 mod card;
 mod editor;
 mod export_dialog;
+mod export_setup;
 mod favorites;
 mod fireshare_form;
 mod grid;
@@ -98,6 +99,7 @@ pub fn run(
             favorites::bind_keys(cx);
             player::bind_keys(cx);
             editor::bind_keys(cx);
+            export_setup::bind_keys(cx);
             #[cfg(windows)]
             let keeper = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(

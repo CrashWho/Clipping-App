@@ -57,9 +57,32 @@ float3 grade(float3 rgb, float2 uv)
     return saturate(rgb);
 }
 
+// Colore del livello. Rimpicciolendo, un campione solo salterebbe dei pixel
+// (bordi e scritte che tremano): si fa la media di quelli coperti.
+float4 layer_color(float2 uv)
+{
+    float2 dx = ddx(uv);
+    float2 dy = ddy(uv);
+    float w, h;
+    tex.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float ratio = max(length(dx * size), length(dy * size));
+    int n = (int)clamp(ceil(ratio - 0.05), 1.0, 6.0);
+    float4 sum = 0.0;
+    for (int y = 0; y < n; y++)
+    {
+        for (int x = 0; x < n; x++)
+        {
+            float2 o = (float2(x, y) + 0.5) / n - 0.5;
+            sum += tex.SampleLevel(smp, uv + dx * o.x + dy * o.y, 0);
+        }
+    }
+    return sum / (n * n);
+}
+
 float4 ps_main(VOut i) : SV_Target
 {
-    float4 c = tex.Sample(smp, i.uv);
+    float4 c = layer_color(i.uv);
     if (grade1.w > 0.0)
     {
         c.rgb = grade(c.rgb, i.uv);

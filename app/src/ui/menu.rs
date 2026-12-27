@@ -34,9 +34,10 @@ actions!(
 /// Contesto delle scorciatoie della libreria fuori dai campi di testo; non
 /// valgono nel player e nell'editor (Canc, Invio, U, F2 lì non devono
 /// toccare la clip).
-pub(super) const LIB_KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor";
+pub(super) const LIB_KEYS: &str =
+    "Library && !TextInput && !HotkeyCapture && !Player && !Editor && !ExportSetup";
 /// Come [`LIB_KEYS`] ma anche dentro i campi di testo.
-const LIB_ANY: &str = "Library && !HotkeyCapture && !Player && !Editor";
+const LIB_ANY: &str = "Library && !HotkeyCapture && !Player && !Editor && !ExportSetup";
 
 /// Scorciatoie della libreria. U vale solo fuori dai campi di testo, così
 /// resta una lettera mentre si scrive nella ricerca. Invio non fa ancora nulla.

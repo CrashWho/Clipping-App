@@ -1,4 +1,4 @@
-//! Esportazione dall'editor: avvio, avanzamento con Annulla, e "Esporta e carica"
+//! Esportazione dall'editor: controlli, avanzamento con Annulla, e "Esporta e carica"
 //! che a fine export apre la finestra dei tag di Fireshare.
 
 use std::path::PathBuf;
@@ -14,11 +14,12 @@ use gpui::{
 use super::editor::secondary;
 use super::shell::{Page, Root};
 use super::{Ui, theme};
-use crate::editor::export::{self, ExportJob};
+use crate::editor::export::{self, ExportJob, Output};
 use crate::library::Job;
 use crate::ui_logic::file_name;
 
 impl Root {
+    /// Controlla che si possa esportare, poi apre la finestra con le scelte.
     pub(super) fn start_export(&mut self, upload: bool, cx: &mut Context<Self>) {
         if upload && !cx.global::<Ui>().fireshare_ready {
             self.show_error(crate::ui_logic::FIRESHARE_MISSING.into(), cx);
@@ -38,7 +39,7 @@ impl Root {
             return;
         };
         e.preview_pause();
-        let p = e.doc.project.clone();
+        let p = &e.doc.project;
         let missing = p.missing_sources();
         if !missing.is_empty() {
             let names: Vec<String> = missing
@@ -62,6 +63,15 @@ impl Root {
             self.show_error("La timeline è vuota.".into(), cx);
             return;
         }
+        self.open_export_setup(upload, cx);
+    }
+
+    /// Esporta il progetto aperto come dice `to`.
+    pub(super) fn run_export(&mut self, to: Output, upload: bool, cx: &mut Context<Self>) {
+        let Some(e) = self.editor.as_ref() else {
+            return;
+        };
+        let p = e.doc.project.clone();
         let of_montage = e
             .is_montage()
             .then(|| (e.file().to_path_buf(), p.title.clone().unwrap_or_default()));
@@ -90,8 +100,7 @@ impl Root {
                 unique_name(&dir, &stem, "modifica")
             }
         };
-        let cfg = clipping_core::config::Config::load(&crate::app::config_path());
-        if ExportJob::start(p, out, cfg.codec, cfg.bitrate_mbps, upload, of_montage).is_some() {
+        if ExportJob::start(p, out, to, upload, of_montage).is_some() {
             self.export_hidden = false;
             watch(cx);
         }

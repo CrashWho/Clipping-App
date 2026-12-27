@@ -350,7 +350,7 @@ pub struct EditorView {
     also: Vec<u64>,
     /// Risoluzione dell'anteprima (altezza), scelta dall'utente.
     preview_h: u32,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     /// Frame mostrati: (versione, immagine) per elemento.
     /// Frame composto dell'anteprima (versione, immagine).
     frame_img: Option<(u64, Arc<RenderImage>)>,

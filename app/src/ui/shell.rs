@@ -41,6 +41,10 @@ pub struct Root {
     pub(super) notice_seq: u64,
     /// Export continuato in sottofondo: la finestra non copre l'editor.
     pub(super) export_hidden: bool,
+    /// Finestra con le scelte dell'export, prima che parta.
+    pub(super) export_setup: Option<super::export_setup::ExportSetup>,
+    /// Finestra appena chiusa: il focus torna all'editor.
+    pub(super) export_refocus: bool,
     /// Clip eliminate ma ancora annullabili: nascoste, nel Cestino allo scadere.
     pub(super) pending_delete: Vec<(u64, Vec<i64>)>,
     /// Per mandare al Cestino le clip in attesa se la finestra si chiude.
@@ -140,6 +144,8 @@ impl Root {
             player: None,
             editor: None,
             export_hidden: false,
+            export_setup: None,
+            export_refocus: false,
             settings: Settings::load(
                 cx.global::<Ui>().bridge.clone(),
                 cx.global::<Ui>().library.cleanup().limit,
@@ -531,8 +537,11 @@ impl Render for Tip {
     }
 }
 
-pub(super) fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tip(text.into())).into()
+pub(super) fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
 /// Tasto tondo a icona della barra in alto; `on` = pagina aperta.
@@ -737,6 +746,7 @@ impl Render for Root {
         let props = self.render_props(cx);
         let upload_dlg = self.render_upload_dialog(window, cx);
         let export_dlg = self.render_export_dialog(cx);
+        let export_setup = self.render_export_setup(window, cx);
         let proj_overlay = self.render_projects_overlay(cx);
         let notice = self.render_notice(cx);
         let sel_bar = self.render_selection_bar(cx);
@@ -790,6 +800,7 @@ impl Render for Root {
             .children(props)
             .children(upload_dlg)
             .children(export_dlg)
+            .children(export_setup)
             .children(proj_overlay)
             .children(sel_bar)
             .children(exp_bar)

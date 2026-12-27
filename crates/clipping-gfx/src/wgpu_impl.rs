@@ -648,4 +648,38 @@ mod tests {
         assert_eq!(out.len(), 4 * 4 * 4);
         assert_eq!(&out[0..4], &[0, 0, 255, 255]);
     }
+
+    /// Rimpicciolendo di 4 volte una scacchiera fine esce grigio uniforme:
+    /// nessun pixel saltato.
+    #[test]
+    fn shrinking_averages_all_pixels() {
+        let Ok(mut c) = Compositor::create((32, 32), (8, 8)) else {
+            eprintln!("niente GPU, test saltato");
+            return;
+        };
+        // Una colonna bianca ogni quattro: la media è un quarto.
+        let src: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| {
+                let v = if i % 4 == 0 { 255 } else { 0 };
+                [v, v, v, 255]
+            })
+            .collect();
+        c.upload(1, 32, 32, &src).unwrap();
+        c.draw(&[DrawLayer {
+            slot: 1,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            grade: DrawGrade::default(),
+            wipe: None,
+        }])
+        .unwrap();
+        let mut out = Vec::new();
+        c.read_bgra(&mut out).unwrap();
+        for px in out.chunks_exact(4) {
+            assert!((i32::from(px[0]) - 64).abs() <= 3, "{px:?}");
+        }
+    }
 }
