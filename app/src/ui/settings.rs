@@ -235,6 +235,7 @@ impl Settings {
         let disk = Config::load(&config_path());
         self.cfg.editor_preview = disk.editor_preview;
         self.cfg.player_volume = disk.player_volume;
+        self.cfg.export = disk.export;
         self.cfg.game_names = disk.game_names;
         self.cfg.blocked_apps = disk.blocked_apps;
         self.cfg.renamed = disk.renamed;
@@ -850,13 +851,13 @@ impl Root {
         let mut rows = vec![
             row(
                 "Codec",
-                Some(if cfg.encoder_device == EncoderDevice::Cpu {
-                    "Con codifica sul processore solo H.264"
+                if cfg.encoder_device == EncoderDevice::Cpu {
+                    Some("Con codifica sul processore solo H.264")
                 } else if cfg.codec == Codec::Av1 {
-                    "File più piccoli, serve una GPU recente (se no HEVC). Vale anche per l'export"
+                    Some("File più piccoli, serve una GPU recente (se no HEVC)")
                 } else {
-                    "Vale anche per l'export"
-                }),
+                    None
+                },
                 segmented_with(
                     "codec",
                     &[

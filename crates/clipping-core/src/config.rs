@@ -107,6 +107,8 @@ pub struct Config {
     /// Limite proposto per la pulizia automatica, in GB (10-1000). Se è
     /// accesa, e con quale limite, lo dice l'indice della libreria.
     pub cleanup_gb: u32,
+    /// Ultime scelte della finestra di export dell'editor.
+    pub export: crate::export::ExportPrefs,
 }
 
 /// Risoluzioni di registrazione (altezza), 0 = originale.
@@ -151,6 +153,7 @@ impl Default for Config {
             light_theme: false,
             matugen_theme: false,
             cleanup_gb: crate::cleanup::DEFAULT_LIMIT_GB,
+            export: Default::default(),
         }
     }
 }
@@ -301,6 +304,7 @@ impl Config {
             light_theme: false,
             matugen_theme: false,
             cleanup_gb: 0,
+            export: Default::default(),
             // Le liste dei giochi le rilegge `follow_game`.
             game_names: BTreeMap::new(),
             blocked_apps: Vec::new(),
@@ -317,6 +321,7 @@ impl Config {
         self.bitrate_mbps = self.bitrate_mbps.clamp(5, 80);
         let (min, max, _) = crate::cleanup::LIMIT_GB;
         self.cleanup_gb = self.cleanup_gb.clamp(min, max);
+        self.export = self.export.normalized();
         if !RECORD_HEIGHTS.contains(&self.record_height) {
             self.record_height = 0;
         }

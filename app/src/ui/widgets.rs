@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use gpui::{
     Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    prelude::FluentBuilder, px, relative, svg,
+    ParentElement, Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, prelude::FluentBuilder, px, relative, svg,
 };
 
 use super::shell::Root;
@@ -60,6 +60,26 @@ pub fn slider(
     on_down: impl Fn(&mut Root, Pixels, usize, &mut Context<Root>) + 'static,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
+    slider_on(
+        id,
+        fraction,
+        track,
+        (theme::raised(), theme::surf()),
+        on_down,
+        cx,
+    )
+}
+
+/// Come [`slider`], con i colori di barra e fondo (per le finestrelle, che
+/// sono già sul colore rialzato).
+pub fn slider_on(
+    id: impl Into<ElementId>,
+    fraction: f32,
+    track: Rc<Cell<Bounds<Pixels>>>,
+    (bar, surface): (Rgba, Rgba),
+    on_down: impl Fn(&mut Root, Pixels, usize, &mut Context<Root>) + 'static,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
     let f = fraction.clamp(0.0, 1.0);
     let cell = track.clone();
     div()
@@ -83,7 +103,7 @@ pub fn slider(
                 .top(px(8.))
                 .h(px(6.))
                 .rounded_full()
-                .bg(theme::raised()),
+                .bg(bar),
         )
         .child(
             div()
@@ -105,7 +125,7 @@ pub fn slider(
                 .rounded_full()
                 .bg(theme::bone())
                 .border_4()
-                .border_color(theme::surf()),
+                .border_color(surface),
         )
         .on_mouse_down(
             MouseButton::Left,
