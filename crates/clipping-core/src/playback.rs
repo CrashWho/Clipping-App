@@ -268,6 +268,48 @@ pub fn y_to_vol(y: f32, h: f32) -> f32 {
     ((h - VOL_PAD - y) / span * VOL_MAX).clamp(0.0, VOL_MAX)
 }
 
+/// Orologio della riproduzione. L'audio dice dove siamo, ma a gradini di 10 ms
+/// e più (il dispositivo suona a blocchi): presi così com'è, i fotogrammi
+/// cadrebbero a passi irregolari, e a 4x si vede. Qui il tempo scorre liscio e
+/// l'audio lo corregge un po' alla volta.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Clock {
+    pos: f64,
+}
+
+impl Clock {
+    /// Oltre questo distacco si va dritti all'audio.
+    const FAR_US: f64 = 60_000.0;
+    /// Quanto si può stare davanti all'audio (se si ferma, ci si ferma).
+    const AHEAD_US: f64 = 30_000.0;
+    /// In quanto tempo si recupera un distacco.
+    const SETTLE_US: f64 = 200_000.0;
+
+    /// Sono passati `dt_us` e l'audio è a `audio_us` dall'inizio.
+    pub fn tick(&mut self, audio_us: i64, dt_us: i64) {
+        let audio = audio_us as f64;
+        // Il dispositivo non è ancora partito.
+        if audio <= 0.0 {
+            return;
+        }
+        let dt = dt_us.max(0) as f64;
+        let next = self.pos + dt;
+        let off = audio - next;
+        self.pos = if off > Self::FAR_US {
+            audio
+        } else {
+            // Mai indietro.
+            (next + off * (dt / Self::SETTLE_US).min(1.0))
+                .min(audio + Self::AHEAD_US)
+                .max(self.pos)
+        };
+    }
+
+    pub fn us(&self) -> i64 {
+        self.pos as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +536,43 @@ mod tests {
         m.add(0, 0, &[0.8, -0.8], 1.0);
         m.add(1, 0, &[0.8, -0.8], 1.0);
         assert_eq!(m.take_ready(), vec![1.0, -1.0]);
+    }
+
+    /// Audio a gradini di 10 ms letto ogni 5, finestra a 60 e 144 Hz.
+    #[test]
+    fn clock_is_smooth_and_follows_the_audio() {
+        for hz in [60, 144] {
+            let dt = 1_000_000 / hz;
+            let audio = |t: i64| ((t - 25_000).max(0) / 5_000 * 5_000) / 10_000 * 10_000;
+            let mut c = Clock::default();
+            let (mut worst, mut last) = (0, 0);
+            for i in 1..hz * 5 {
+                let t = i * dt;
+                c.tick(audio(t), dt);
+                if t > 500_000 {
+                    worst = worst.max((c.us() - last - dt).abs());
+                    assert!((c.us() - audio(t)).abs() < 20_000, "{hz} Hz a {t}");
+                }
+                last = c.us();
+            }
+            // Preso dall'audio il passo sbaglia di 7-10 ms.
+            assert!(worst < 1_000, "{hz} Hz: {worst} µs");
+        }
+    }
+
+    #[test]
+    fn clock_waits_and_catches_up() {
+        let mut c = Clock::default();
+        c.tick(0, 16_000);
+        assert_eq!(c.us(), 0);
+        // Audio fermo: un soffio avanti e poi aspetta, mai indietro.
+        for _ in 0..100 {
+            c.tick(10_000, 16_000);
+        }
+        assert_eq!(c.us(), 40_000);
+        c.tick(5_000, 16_000);
+        assert_eq!(c.us(), 40_000);
+        c.tick(500_000, 16_000);
+        assert_eq!(c.us(), 500_000);
     }
 }

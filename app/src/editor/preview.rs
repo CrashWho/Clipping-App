@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clipping_audio::AudioOut;
-use clipping_core::playback::{MIX_RATE, frames_before, us_to_frame};
+use clipping_core::playback::{Clock, MIX_RATE, frames_before, us_to_frame};
 use clipping_core::project::{Item, Project, Source, TextStyle, TrackKind};
 use clipping_core::scene::{audio_items, mix_at, scene_at};
 use clipping_core::stretch::Stretch;
@@ -70,6 +70,9 @@ pub struct Preview {
     base_us: i64,
     played0: i64,
     started: Instant,
+    /// Posizione liscia dietro all'audio, mossa da `tick`.
+    clock: Clock,
+    ticked: Instant,
     generation: u64,
     duration_us: i64,
     /// `Project::timing_key` dell'ultimo progetto mandato con `set_project`.
@@ -101,6 +104,8 @@ impl Preview {
             base_us: 0,
             played0: 0,
             started: Instant::now(),
+            clock: Clock::default(),
+            ticked: Instant::now(),
             generation: 0,
             duration_us: project.duration_us(),
             timing: project.timing_key(),
@@ -156,10 +161,8 @@ impl Preview {
         if !self.playing {
             return self.base_us;
         }
-        let acked = self.lock().ack == self.generation;
         let pos = match &self.audio {
-            Some(_) if !acked => self.base_us,
-            Some(a) => self.base_us + (a.played_us() - self.played0).max(0),
+            Some(_) => self.base_us + self.clock.us(),
             None => self.base_us + self.started.elapsed().as_micros() as i64,
         };
         pos.min(self.duration_us)
@@ -174,6 +177,8 @@ impl Preview {
         }
         self.playing = true;
         self.started = Instant::now();
+        self.clock = Clock::default();
+        self.ticked = self.started;
         if let Some(a) = &self.audio {
             self.played0 = if self.lock().ack == self.generation {
                 a.played_us()
@@ -211,6 +216,7 @@ impl Preview {
         self.base_us = us;
         self.played0 = 0;
         self.started = Instant::now();
+        self.clock = Clock::default();
         self.target.store(us, Ordering::Release);
         self.send(Cmd::Seek(us, self.generation));
     }
@@ -218,6 +224,16 @@ impl Preview {
     /// Da chiamare a ogni giro della UI: aggiorna la testina per il thread e
     /// ferma la riproduzione in fondo. Restituisce la posizione.
     pub fn tick(&mut self) -> i64 {
+        let now = Instant::now();
+        let dt = (now - self.ticked).as_micros() as i64;
+        self.ticked = now;
+        // Dopo un salto l'audio vecchio non conta.
+        if self.playing
+            && let Some(a) = &self.audio
+            && self.lock().ack == self.generation
+        {
+            self.clock.tick(a.played_us() - self.played0, dt);
+        }
         let pos = self.position_us();
         self.target.store(pos, Ordering::Release);
         if self.playing && pos >= self.duration_us {
@@ -247,6 +263,38 @@ impl Drop for Preview {
     }
 }
 
+/// Come è andata la riproduzione accelerata: una riga nel log quando finisce,
+/// per capire dove si perde tempo sui PC degli altri.
+#[derive(Default)]
+struct FastStats {
+    shown: u32,
+    late: u32,
+    wait: Duration,
+    worst: Duration,
+}
+
+impl FastStats {
+    fn add(&mut self, wait: Duration, late: bool) {
+        self.shown += 1;
+        self.late += u32::from(late);
+        self.wait += wait;
+        self.worst = self.worst.max(wait);
+    }
+
+    fn log(self) {
+        if self.shown < 30 {
+            return;
+        }
+        crate::log_msg(&format!(
+            "anteprima accelerata: {} fotogrammi, {} in ritardo, attesa media {:.1} ms, massima {:.1} ms",
+            self.shown,
+            self.late,
+            self.wait.as_secs_f32() * 1000.0 / self.shown as f32,
+            self.worst.as_secs_f32() * 1000.0,
+        ));
+    }
+}
+
 struct VSrc {
     reader: Option<Reader>,
     /// Tempo nel file dell'ultimo frame dato.
@@ -257,7 +305,12 @@ struct VSrc {
     text_key: Option<u64>,
     /// Aperto in anticipo e già posizionato qui (tempo nel file).
     primed_at: Option<i64>,
+    /// Accelerato: il prossimo frame, già pronto.
+    ahead: Option<Shot>,
 }
+
+/// Frame decodificato: tempo nel file, misura, pixel.
+type Shot = (i64, u32, u32, Vec<u8>);
 
 impl VSrc {
     fn new(frame_us: i64) -> VSrc {
@@ -268,6 +321,7 @@ impl VSrc {
             image_done: false,
             text_key: None,
             primed_at: None,
+            ahead: None,
         }
     }
 
@@ -278,7 +332,28 @@ impl VSrc {
         self.frame_us = 1_000_000 / r.fps.max(1) as i64;
         self.reader = Some(r);
         self.primed_at = Some(at);
+        self.ahead = None;
         Ok(())
+    }
+
+    /// Avanti fino al frame che copre `want`; quelli prima non si convertono.
+    fn read_to(&mut self, want: i64) -> Option<Shot> {
+        let r = self.reader.as_mut()?;
+        r.skip_to(want);
+        let mut got = None;
+        loop {
+            match r.read() {
+                Ok(Some(Sample::Video { pts_us, bgra })) => {
+                    got = Some((pts_us, r.width, r.height, bgra));
+                    if pts_us + self.frame_us / 2 >= want {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        got
     }
 }
 
@@ -492,6 +567,8 @@ fn worker(
     let mut tex: HashMap<u64, (u32, u32)> = HashMap::new();
     let mut redraw = true;
     let mut drawn_at = i64::MIN;
+    let mut late = false;
+    let mut fast = FastStats::default();
     let mut luts = Luts::default();
     loop {
         // Comandi.
@@ -520,7 +597,10 @@ fn worker(
                     redraw = true;
                     lock().ack = g;
                 }
-                Ok(Cmd::Play(on)) => playing = on,
+                Ok(Cmd::Play(on)) => {
+                    playing = on;
+                    std::mem::take(&mut fast).log();
+                }
                 Ok(Cmd::Width(w)) => {
                     width = w;
                     vsrc.clear();
@@ -538,7 +618,12 @@ fn worker(
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        let t = target.load(Ordering::Acquire);
+        let mut t = target.load(Ordering::Acquire);
+        if playing {
+            // I fotogrammi del progetto, come nell'export: su uno schermo
+            // veloce quelli in più costerebbero senza vedersi.
+            t -= t % project.frame_us().max(1);
+        }
         let mut worked = false;
 
         // Sorgenti video da tenere aperte: vicine alla testina, tracce visibili.
@@ -576,6 +661,7 @@ fn worker(
         for (id, src) in vsrc.iter_mut() {
             if tex.contains_key(id) && !visible.contains(id) {
                 src.last = i64::MIN;
+                src.ahead = None;
                 src.image_done = false;
                 src.text_key = None;
             }
@@ -644,26 +730,35 @@ fn worker(
                         let far = (1e6 * f64::from(it.speed.max(1.0))) as i64;
                         want < src.last - half || want > src.last + far
                     };
-                    if jump {
-                        let _ = r.seek(want);
+                    // Chi resta indietro recupera un po' alla volta: meglio
+                    // un'immagine in ritardo che una ferma.
+                    let step = (project.frame_us() * 3) as f64 * f64::from(it.speed);
+                    let want = if playing && it.speed > 1.0 && !jump {
+                        want.min(src.last + step as i64)
                     } else {
-                        // Accelerato: i frame in mezzo non si vedono.
-                        r.skip_to(want);
-                    }
-                    // Avanti fino al frame che copre `want`.
-                    let mut got = None;
-                    loop {
-                        match r.read() {
-                            Ok(Some(Sample::Video { pts_us, bgra })) => {
-                                let (w, h) = (r.width, r.height);
-                                got = Some((pts_us, w, h, bgra));
-                                if pts_us + half >= want {
-                                    break;
-                                }
-                            }
-                            Ok(Some(_)) => {}
-                            _ => break,
+                        want
+                    };
+                    let ahead = src.ahead.take();
+                    let started = Instant::now();
+                    let ready = !jump && !dirty;
+                    let got = match ahead {
+                        Some(a) if ready && a.0 - src.frame_us <= want && want <= a.0 + half => {
+                            Some(a)
                         }
+                        // Il lettore è già oltre: per tornare serve il salto.
+                        Some(a) if jump || want < a.0 => {
+                            let _ = r.seek(want);
+                            src.read_to(want)
+                        }
+                        _ => {
+                            if jump {
+                                let _ = r.seek(want);
+                            }
+                            src.read_to(want)
+                        }
+                    };
+                    if playing && it.speed > 1.0 {
+                        fast.add(started.elapsed(), late);
                     }
                     if let Some((pts, w, h, bgra)) = got {
                         src.last = pts;
@@ -686,6 +781,8 @@ fn worker(
         }
         if redraw && let Some(c) = comp.as_mut() {
             redraw = false;
+            // Fotogrammi saltati: non c'è tempo per prepararne altri.
+            late = drawn_at != i64::MIN && t - drawn_at > project.frame_us() * 3 / 2;
             drawn_at = t;
             let layers: Vec<DrawLayer> = scene_at(&project, t)
                 .layers
@@ -742,6 +839,23 @@ fn worker(
                 // Un file che non si apre lo segnala già l'elemento visibile.
                 let _ = src.open(it.source.path(), it.in_us, width);
                 worked = true;
+            }
+        }
+
+        // Accelerato: mentre si aspetta si prepara il frame dopo, che ha
+        // dietro parecchi frame da decodificare.
+        if playing && !worked && !late {
+            let next = scene_at(&project, t + project.frame_us());
+            for l in &next.layers {
+                let fast = project.item(l.item_id).is_some_and(|i| i.speed > 1.0);
+                if let Some(src) = vsrc.get_mut(&l.item_id).filter(|s| {
+                    fast && s.ahead.is_none()
+                        && s.last != i64::MIN
+                        && l.src_us > s.last + s.frame_us / 2
+                }) {
+                    src.ahead = src.read_to(l.src_us);
+                    worked |= src.ahead.is_some();
+                }
             }
         }
 
