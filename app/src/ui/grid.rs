@@ -298,8 +298,9 @@ pub(super) fn expiring_pill(
             ))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.clips.expiring = !on;
-                this.clips.grid = true;
+                this.open_grid();
                 this.clips.from_search = false;
+                this.clips.from_home = false;
                 this.clips.follow = true;
                 cx.notify();
             }))

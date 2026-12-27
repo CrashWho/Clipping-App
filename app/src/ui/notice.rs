@@ -290,6 +290,7 @@ impl Root {
             .right(px(PAD))
             // Sopra la striscia delle clip o la barra della griglia.
             .bottom(px(match self.page {
+                super::shell::Page::Home => super::home::TODO_H + 12.,
                 super::shell::Page::Clips if self.clips.grid => 92.,
                 super::shell::Page::Clips => super::stage::STRIP_H + 12.,
                 _ => 28.,

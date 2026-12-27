@@ -78,7 +78,7 @@ pub fn render(
                                 }
                             }),
                         )
-                        .child(video(root, clip, s, cx))
+                        .child(video(root, clip, s.video, cx))
                         .child(controls),
                 )
                 .child(side(root, clip, s, cx)),
@@ -88,12 +88,16 @@ pub fn render(
 }
 
 /// Il fotogramma del player, o la miniatura finché non serve caricarlo.
-fn video(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl IntoElement {
+pub(super) fn video(
+    root: &Root,
+    clip: &Clip,
+    (w, h): (f32, f32),
+    cx: &mut Context<Root>,
+) -> gpui::Stateful<gpui::Div> {
     let now = chrono::Local::now().naive_local();
     let ui = cx.global::<Ui>();
     let upload = ui.uploads.states().get(&clip.id).copied();
     let id = clip.id;
-    let (w, h) = s.video;
     let frame = root
         .player
         .as_ref()
@@ -128,16 +132,15 @@ fn video(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl Int
         )
 }
 
-/// Titolo, dati e azioni accanto al video.
-fn side(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl IntoElement {
-    let now = chrono::Local::now().naive_local();
+/// Titolo della clip in grande, o il campo per cambiarlo.
+pub(super) fn heading(root: &Root, clip: &Clip, size: f32, lines: usize) -> AnyElement {
     let id = clip.id;
     let editing = root
         .rename
         .as_ref()
         .filter(|r| r.id == id)
         .map(|r| r.input.clone());
-    let title = match editing {
+    match editing {
         Some(input) => div()
             .flex_1()
             .min_w_0()
@@ -157,12 +160,20 @@ fn side(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl Into
             .min_w_0()
             .font_family(theme::DISPLAY)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(26.))
-            .line_height(px(32.))
-            .line_clamp(2)
+            .text_size(px(size))
+            .line_height(px(size * 1.23))
+            .overflow_hidden()
+            .line_clamp(lines)
+            .text_ellipsis()
             .child(display_title(clip))
             .into_any_element(),
-    };
+    }
+}
+
+/// Titolo, dati e azioni accanto al video.
+fn side(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl IntoElement {
+    let now = chrono::Local::now().naive_local();
+    let id = clip.id;
     let audio = match clip.audio_tracks {
         3 => "Mix, gioco, microfono".to_string(),
         _ => crate::ui_logic::audio_line(clip),
@@ -185,28 +196,33 @@ fn side(root: &Root, clip: &Clip, s: Stage, cx: &mut Context<Root>) -> impl Into
         .flex()
         .flex_col()
         .child(
-            div().flex().items_start().gap(px(8.)).child(title).child(
-                div()
-                    .id("stage-more")
-                    .size(px(32.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|st| st.bg(theme::raised()))
-                    .child(
-                        svg()
-                            .path(theme::icon("more"))
-                            .size(px(18.))
-                            .text_color(theme::muted()),
-                    )
-                    .tooltip(tip("Altre azioni"))
-                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                        this.open_menu(id, ev.position(), cx)
-                    })),
-            ),
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(heading(root, clip, 26., 2))
+                .child(
+                    div()
+                        .id("stage-more")
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(theme::raised()))
+                        .child(
+                            svg()
+                                .path(theme::icon("more"))
+                                .size(px(18.))
+                                .text_color(theme::muted()),
+                        )
+                        .tooltip(tip("Altre azioni"))
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                            this.open_menu(id, ev.position(), cx)
+                        })),
+                ),
         )
         .child(
             div()
@@ -337,7 +353,7 @@ fn action_in(
 
 /// "Rainbow Six Siege, 3 minuti fa", più tardi "oggi 21:04" o "16 dic". Con
 /// il titolo uguale al gioco resta solo il momento.
-fn when_line(clip: &Clip, now: chrono::NaiveDateTime) -> String {
+pub(super) fn when_line(clip: &Clip, now: chrono::NaiveDateTime) -> String {
     let at = clip.sort_time();
     let when = if (now - at).num_minutes() < 60 {
         fmt_ago(at, now)

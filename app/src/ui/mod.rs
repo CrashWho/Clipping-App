@@ -24,6 +24,7 @@ mod export_setup;
 mod favorites;
 mod fireshare_form;
 mod grid;
+mod home;
 mod input;
 mod menu;
 mod notice;

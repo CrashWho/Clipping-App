@@ -44,7 +44,7 @@ pub(super) enum ProjRef {
 
 impl ProjRef {
     /// Per gli id degli elementi disegnati.
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         match self {
             ProjRef::Clip(id) => id.to_string(),
             ProjRef::Montage(f) => f.to_string_lossy().into_owned(),
@@ -86,6 +86,16 @@ impl ProjectsState {
         self.read_at = None;
         self.epoch += 1;
     }
+}
+
+/// Progetto da finire, come lo mostra la Home.
+pub(super) struct Todo {
+    pub who: ProjRef,
+    pub name: String,
+    /// Prima clip, per la miniatura.
+    pub cover: Option<Clip>,
+    pub state: String,
+    pub color: gpui::Rgba,
 }
 
 fn to_export(s: &Summary) -> bool {
@@ -235,7 +245,7 @@ impl Root {
         cx.notify();
     }
 
-    fn proj_open(
+    pub(super) fn proj_open(
         &mut self,
         id: ProjRef,
         export: bool,
@@ -253,6 +263,42 @@ impl Root {
         if export && self.editor.is_some() {
             self.start_export(upload, cx);
         }
+    }
+
+    /// Progetti mai esportati o cambiati dopo, i più recenti prima; col gioco
+    /// scelto solo i suoi.
+    pub(super) fn unfinished(&self, all: &[Clip], now: NaiveDateTime) -> Vec<Todo> {
+        let game = self.clips.game.as_deref();
+        (self.projects.cache.iter())
+            .filter(|(_, s)| to_export(s))
+            .filter_map(|(who, s)| {
+                let (name, paths) = match who {
+                    ProjRef::Clip(id) => {
+                        let c = all.iter().find(|c| c.id == *id)?;
+                        if self.is_pending_delete(*id) {
+                            return None;
+                        }
+                        (display_title(c), std::slice::from_ref(&c.path))
+                    }
+                    ProjRef::Montage(_) => (s.title.clone()?, &s.clips[..]),
+                };
+                let clips: Vec<&Clip> = paths
+                    .iter()
+                    .filter_map(|p| all.iter().find(|c| c.path == *p))
+                    .collect();
+                if game.is_some_and(|g| clips.iter().all(|c| c.game != g)) {
+                    return None;
+                }
+                let (state, color) = status(s, now);
+                Some(Todo {
+                    who: who.clone(),
+                    name,
+                    cover: clips.first().map(|c| (*c).clone()),
+                    state,
+                    color,
+                })
+            })
+            .collect()
     }
 
     fn proj_delete(&mut self, id: &ProjRef, cx: &mut Context<Self>) {

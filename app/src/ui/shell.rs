@@ -23,6 +23,7 @@ use crate::ui_logic::buffer_lines;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
+    Home,
     Clips,
     Projects,
     Settings,
@@ -75,6 +76,8 @@ pub struct Root {
     pub(super) controls: super::player::Controls,
     /// Editor aperto (pagina Editor).
     pub(super) editor: Option<super::editor::EditorView>,
+    /// Editor aperto dalla Home: chiudendolo si torna lì.
+    pub(super) editor_from_home: bool,
     pub(super) settings: Settings,
     /// Pagina Progetti: filtro, cache dei riassunti, menu, Annulla.
     pub(super) projects: super::projects::ProjectsState,
@@ -105,7 +108,8 @@ impl Root {
         focus.focus(window);
         let warning = cx.global::<Ui>().library.warning().map(str::to_string);
         let mut root = Root {
-            page: Page::Clips,
+            page: Page::Home,
+            editor_from_home: false,
             clips: Default::default(),
             search,
             buffer: BufferStatus::default(),
@@ -200,8 +204,10 @@ impl Root {
         self.rename_sub = None;
         self.settings.space.reload();
         self.multi.clear();
+        self.select_mode = false;
         self.sort_open = false;
         self.clips.game_open = false;
+        self.clips.from_home = false;
         cx.notify();
     }
 
@@ -229,6 +235,10 @@ impl Root {
         div()
             .flex()
             .flex_none()
+            .child(
+                word("nav-home", "Home", self.page == Page::Home)
+                    .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
+            )
             .child(
                 word("nav-clips", "Clip", list(List::All))
                     .on_click(cx.listener(|this, _, _, cx| this.go_list(List::All, cx))),
@@ -329,11 +339,8 @@ impl Root {
                     .flex_none()
                     .cursor_pointer()
                     .child(mark(28.))
-                    .tooltip(tip("Clipping"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.go_list(List::All, cx);
-                        this.clips.grid = false;
-                    })),
+                    .tooltip(tip("Home"))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
             )
             .child(self.nav_words(narrow, cx))
             .children(game)
@@ -501,6 +508,7 @@ impl Root {
         match self.page.clone() {
             Page::Settings => self.render_settings(window, cx),
             Page::Editor => self.render_editor(window, cx),
+            Page::Home => self.render_home(window, cx),
             Page::Clips => self.render_clips(window, cx),
             Page::Projects => self.render_projects(window, cx),
         }

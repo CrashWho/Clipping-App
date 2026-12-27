@@ -76,12 +76,12 @@ pub(super) fn clip_by_id(cx: &App, id: i64) -> Option<Clip> {
 }
 
 impl Root {
-    /// La clip su cui agiscono i tasti: quella in primo piano nella pagina
-    /// Clip. Con una finestra aperta sopra, nessuna.
+    /// La clip su cui agiscono i tasti: quella in primo piano nella Home
+    /// o nella pagina Clip. Con una finestra aperta sopra, nessuna.
     pub(super) fn target(&self) -> Option<i64> {
-        self.clips.shown.filter(|_| {
-            self.page == Page::Clips && self.props.is_none() && self.upload_dlg.is_none()
-        })
+        self.clips
+            .shown
+            .filter(|_| self.on_clips() && self.props.is_none() && self.upload_dlg.is_none())
     }
 
     pub(super) fn on_edit_key(&mut self, _: &EditClip, w: &mut Window, cx: &mut Context<Self>) {

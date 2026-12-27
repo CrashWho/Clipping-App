@@ -142,12 +142,17 @@ impl Root {
     /// Clip in grande e subito in riproduzione.
     pub(super) fn watch(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         // Dai progetti la clip può non essere nell'elenco filtrato.
-        if !self.clips.nav.contains(&id) || self.page != Page::Clips {
+        // Nella Home la clip parte lì dov'è.
+        let home = self.page == Page::Home && self.clips.nav.contains(&id);
+        if !self.clips.nav.contains(&id) || !self.on_clips() {
             self.clips.list = List::All;
             self.clips.game = None;
             self.search.update(cx, |t, cx| t.replace_text("", cx));
         }
         self.show_stage(id, window, cx);
+        if home {
+            self.page = Page::Home;
+        }
         self.clips.shown = Some(id);
         if self.load_player(window, cx)
             && let Some(p) = self.player.as_mut()
@@ -251,6 +256,7 @@ impl Root {
     }
 
     pub(super) fn on_mark_in(&mut self, _: &MarkIn, w: &mut Window, cx: &mut Context<Self>) {
+        self.leave_home(cx);
         self.with_player(w, cx, |p| {
             let d = p.pb.duration_us();
             p.marks.set_start(p.pb.position_us(), d);
@@ -258,10 +264,31 @@ impl Root {
     }
 
     pub(super) fn on_mark_out(&mut self, _: &MarkOut, w: &mut Window, cx: &mut Context<Self>) {
+        self.leave_home(cx);
         self.with_player(w, cx, |p| {
             let d = p.pb.duration_us();
             p.marks.set_end(p.pb.position_us(), d);
         });
+    }
+
+    /// Maniglie al loro posto: nella Home non si vedono.
+    pub(super) fn reset_marks(&mut self) {
+        if let Some(p) = self.player.as_mut().filter(|p| p.saving.is_none()) {
+            p.marks = Marks::full(p.pb.duration_us());
+        }
+    }
+
+    /// Il taglio si fa nella pagina Clip, dove ci sono le maniglie.
+    fn leave_home(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Home
+            && self.target().is_some()
+            && self.menu.is_none()
+            && self.rename.is_none()
+        {
+            self.selected = self.clips.shown;
+            self.clips.follow = true;
+            self.go(Page::Clips, cx);
+        }
     }
 
     /// Esc: prima toglie il taglio, poi ferma il video. `false` se non c'era
@@ -271,7 +298,7 @@ impl Root {
             return false;
         }
         match self.player.as_mut() {
-            Some(p) if p.saving.is_some() => true,
+            Some(p) if p.saving.is_some() && self.page != Page::Home => true,
             Some(p) if !p.marks.is_full(p.pb.duration_us()) => {
                 p.marks = Marks::full(p.pb.duration_us());
                 cx.notify();
@@ -294,6 +321,13 @@ impl Root {
             return self.player_mouse_up();
         }
         self.drag_controls(drag, x, cx);
+    }
+
+    /// Clic fuori dalla ricerca: i tasti tornano alla clip.
+    pub(super) fn leave_search(&self, window: &mut Window) {
+        if self.rename.is_none() {
+            window.focus(&self.focus);
+        }
     }
 
     fn drag_controls(&mut self, drag: Drag, x: Pixels, cx: &mut Context<Self>) {
@@ -425,6 +459,131 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// Sopra il video della Home: play, e a clip aperta tempo e barra. Mentre
+    /// va si vede solo passandoci sopra col mouse.
+    pub(super) fn home_controls(
+        &self,
+        clip: &Clip,
+        group: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = self.player.as_ref().filter(|p| p.id == clip.id);
+        let playing = p.is_some_and(|p| p.pb.is_playing());
+        let dragging = self.controls.drag.is_some();
+        let muted = self.controls.level() == 0.0;
+        let bar = p.map(|p| {
+            let (dur, pos) = (p.pb.duration_us(), p.pb.position_us());
+            let frac = (pos as f64 / dur.max(1) as f64).clamp(0.0, 1.0) as f32;
+            let cell = self.controls.track.clone();
+            div()
+                .id("home-bar")
+                .flex_1()
+                .min_w_0()
+                .h(px(36.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .rounded_full()
+                .bg(gpui::rgba(0x000000b8))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(gpui::rgba(0xffffff55))
+                        .child(
+                            canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac))
+                                .rounded_full()
+                                .bg(gpui::white()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO)
+                        .text_size(px(12.))
+                        .text_color(gpui::white())
+                        .child(format!("{} / {}", clock(pos), clock(dur))),
+                )
+                .child(
+                    div()
+                        .id("home-mute")
+                        .child(
+                            svg()
+                                .path(theme::icon(if muted { "mute" } else { "vol" }))
+                                .size(px(17.))
+                                .text_color(gpui::white()),
+                        )
+                        .tooltip(tip(if muted {
+                            "Riattiva l'audio"
+                        } else {
+                            "Togli l'audio"
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.leave_search(window);
+                                this.controls.muted = !this.controls.muted;
+                                this.apply_volume();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                        // Non deve arrivare al video, che metterebbe in pausa.
+                        cx.stop_propagation();
+                        this.leave_search(window);
+                        this.controls.drag = Some(Drag::Seek);
+                        this.drag_controls(Drag::Seek, ev.position.x, cx);
+                    }),
+                )
+        });
+        div()
+            .absolute()
+            .left(px(18.))
+            .right(px(18.))
+            .bottom(px(18.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(playing && !dragging, |d| {
+                d.opacity(0.).group_hover(group, |s| s.opacity(1.))
+            })
+            .child(
+                // Il clic lo prende il video intero.
+                div()
+                    .size(px(52.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(gpui::rgb(0xf2ece4))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(theme::icon(if playing { "pause" } else { "tri" }))
+                            .size(px(18.))
+                            .when(!playing, |s| s.ml(px(2.)))
+                            .text_color(gpui::rgb(0x111216)),
+                    ),
+            )
+            .children(bar)
     }
 
     /// Riga sotto il video: play, tempo, barra con le maniglie del taglio e

@@ -775,6 +775,9 @@ impl Root {
         view.read_names(&cx.global::<Ui>().library.snapshot());
         self.editor = Some(view);
         self.menu = None;
+        if self.page != Page::Editor {
+            self.editor_from_home = self.page == Page::Home;
+        }
         self.page = Page::Editor;
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(|p| file_name(p)).collect();
@@ -833,7 +836,9 @@ impl Root {
             cx.drop_image(img, Some(window));
         }
         if self.page == Page::Editor {
-            self.page = if e.is_montage() {
+            self.page = if self.editor_from_home {
+                Page::Home
+            } else if e.is_montage() {
                 Page::Projects
             } else {
                 Page::Clips
@@ -2099,7 +2104,9 @@ impl Root {
             .child(
                 ghost("ed-back", "back", None)
                     .ml(px(-10.))
-                    .tooltip(tip(if montage {
+                    .tooltip(tip(if self.editor_from_home {
+                        "Torna alla Home (Esc). È già tutto salvato."
+                    } else if montage {
                         "Torna ai progetti (Esc). Il montaggio è già salvato."
                     } else {
                         "Torna alle clip (Esc). Il progetto è già salvato."

@@ -58,8 +58,14 @@ pub fn thumb(clip: &Clip, thumbs: &Path, w: f32, h: f32, radius: f32) -> gpui::D
     }
 }
 
+/// Una riga che finisce coi puntini. `truncate()` dentro una riga flessibile li
+/// perde: GPUI misura il testo una volta sola, quando non sa ancora il posto.
+pub fn one_line() -> gpui::Div {
+    div().overflow_hidden().line_clamp(1).text_ellipsis()
+}
+
 /// Durata nell'angolo in basso a destra della miniatura.
-pub fn duration_chip(clip: &Clip) -> impl IntoElement {
+pub fn duration_chip(clip: &Clip) -> gpui::Div {
     div()
         .absolute()
         .right(px(6.))
