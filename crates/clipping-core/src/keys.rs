@@ -232,10 +232,22 @@ impl Item {
     /// Scala a `v` a `t_us` tenendo fermo il centro. Con la scala animata
     /// scrive anche i key della posizione in quel punto.
     pub fn set_scale_centered(&mut self, t_us: i64, v: f32) {
+        self.set_scale_around(t_us, v, (0.0, 0.0));
+    }
+
+    /// Come `set_scale_centered`, ma resta fermo il punto `fixed`: da -1 a 1
+    /// sui due lati dell'elemento, (0, 0) è il centro e (-1, -1) l'angolo in
+    /// alto a sinistra.
+    pub fn set_scale_around(&mut self, t_us: i64, v: f32, fixed: (f32, f32)) {
         let (w, h) = self.source.size();
         let old = self.value_at(Prop::Scale, t_us);
-        let x = self.value_at(Prop::X, t_us) + w as f32 * (old - v) / 2.0;
-        let y = self.value_at(Prop::Y, t_us) + h as f32 * (old - v) / 2.0;
+        let d = (old - v) / 2.0;
+        let (dx, dy) = (w as f32 * d, h as f32 * d);
+        // Il centro si sposta verso il punto fermo, nel verso dell'elemento.
+        let (ax, ay) = (dx * fixed.0, dy * fixed.1);
+        let (sin, cos) = self.value_at(Prop::Rotation, t_us).to_radians().sin_cos();
+        let x = self.value_at(Prop::X, t_us) + dx + ax * cos - ay * sin;
+        let y = self.value_at(Prop::Y, t_us) + dy + ax * sin + ay * cos;
         if self.animated(Prop::Scale) {
             self.set_key(Prop::Scale, t_us, v);
             self.set_key(Prop::X, t_us, x);
@@ -285,6 +297,35 @@ impl Item {
                 ..*k
             })
             .collect()
+    }
+
+    /// Angolo `corner` (-1 o 1 sui due lati) sul canvas.
+    pub fn corner_at(&self, t_us: i64, corner: (f32, f32)) -> (f32, f32) {
+        let v = |p| self.value_at(p, t_us);
+        let (w, h) = self.source.size();
+        let (w, h) = (
+            w as f32 * v(Prop::Scale) / 2.0,
+            h as f32 * v(Prop::Scale) / 2.0,
+        );
+        let (sin, cos) = v(Prop::Rotation).to_radians().sin_cos();
+        let (x, y) = (w * corner.0, h * corner.1);
+        (
+            v(Prop::X) + w + x * cos - y * sin,
+            v(Prop::Y) + h + x * sin + y * cos,
+        )
+    }
+
+    /// Scala che porta l'angolo `corner` più vicino possibile a `to` (canvas)
+    /// con quello opposto fermo e le proporzioni di prima.
+    pub fn scale_toward(&self, t_us: i64, corner: (f32, f32), to: (f32, f32)) -> f32 {
+        let (ox, oy) = self.corner_at(t_us, (-corner.0, -corner.1));
+        let (sin, cos) = self.value_at(Prop::Rotation, t_us).to_radians().sin_cos();
+        let (dx, dy) = (to.0 - ox, to.1 - oy);
+        // Nel verso dell'elemento, poi sulla sua diagonale.
+        let (x, y) = (dx * cos + dy * sin, dy * cos - dx * sin);
+        let (w, h) = self.source.size();
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+        (x * w * corner.0 + y * h * corner.1) / (w * w + h * h)
     }
 
     /// La durata è cambiata di `ratio` volte con la velocità: i key restano
@@ -444,6 +485,31 @@ mod tests {
         it.set_key(Prop::Opacity, 1_000_000, 0.5);
         it.remove_keys_at(1_000_000);
         assert!(it.keys.is_empty());
+    }
+
+    #[test]
+    fn dragging_a_corner_keeps_the_opposite_one() {
+        for rot in [0.0, 30.0, 135.0] {
+            for corner in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let mut it = item();
+                (it.x, it.y, it.rotation) = (40.0, 70.0, rot);
+                let opposite = (-corner.0, -corner.1);
+                let still = it.corner_at(0, opposite);
+                let from = it.corner_at(0, corner);
+                assert!((it.scale_toward(0, corner, from) - 1.0).abs() < 1e-4);
+                // Lungo la diagonale, il doppio più lontano.
+                let to = (2.0 * from.0 - still.0, 2.0 * from.1 - still.1);
+                let v = it.scale_toward(0, corner, to);
+                assert!((v - 2.0).abs() < 1e-4, "{rot} {corner:?}: {v}");
+                it.set_scale_around(0, v, opposite);
+                for (a, b) in [
+                    (it.corner_at(0, opposite), still),
+                    (it.corner_at(0, corner), to),
+                ] {
+                    assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
+                }
+            }
+        }
     }
 
     #[test]

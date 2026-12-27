@@ -321,6 +321,14 @@ enum Drag {
     Speed,
     /// Maniglia di rotazione nell'anteprima.
     Rotate(u64),
+    /// Angolo tirato nell'anteprima (-1 o 1 sui due lati), e distanza del
+    /// clic da lì in px del canvas.
+    Resize {
+        id: u64,
+        corner: (f32, f32),
+        dx: f32,
+        dy: f32,
+    },
     /// Linea del volume di un elemento audio; `top` = bordo alto
     /// dell'elemento nella timeline.
     Volume {
@@ -1822,6 +1830,36 @@ impl Root {
             cx.notify();
             return;
         }
+        // Angoli dell'elemento scelto: si ridimensiona.
+        let on_corner = e.selected.and_then(|id| {
+            let it = e.doc.project.items_at(t).into_iter().find(|i| i.id == id)?;
+            let size = (
+                e.doc.project.width as f32 * k,
+                e.doc.project.height as f32 * k,
+            );
+            let (px, py) = (cxp * k, cyp * k);
+            // Su un elemento piccolo resta posto al centro per spostarlo.
+            let (w, h) = it.source.size();
+            let side = w.min(h) as f32 * it.value_at(Prop::Scale, it.rel(t)) * k;
+            let reach = CORNER_HANDLE.min(side / 3.0);
+            CORNERS.into_iter().find_map(|corner| {
+                let (hx, hy) = corner_handle(it, k, it.rel(t), corner, size);
+                let near = (px - hx).abs().max((py - hy).abs()) <= reach;
+                let (x, y) = it.corner_at(it.rel(t), corner);
+                near.then_some(Drag::Resize {
+                    id,
+                    corner,
+                    dx: cxp - x,
+                    dy: cyp - y,
+                })
+            })
+        });
+        if let Some(drag) = on_corner {
+            e.doc.checkpoint();
+            e.drag = Some(drag);
+            cx.notify();
+            return;
+        }
         let hit = hit_at(&e.doc.project, t, cxp, cyp);
         match hit {
             Some((id, dx, dy)) => {
@@ -1920,6 +1958,30 @@ impl Root {
                     let cyp = oy + (v(Prop::Y) + h as f32 * v(Prop::Scale) / 2.0) * k;
                     let r = rotation_toward(cxp, cyp, f32::from(pos.x), f32::from(pos.y));
                     it.set_value(Prop::Rotation, rel, r);
+                }
+            }
+            Drag::Resize { id, corner, dx, dy } => {
+                let Some((ox, oy, k)) = stage_box(e) else {
+                    return;
+                };
+                let (cw, ch) = (e.doc.project.width, e.doc.project.height);
+                if let Some(it) = e.doc.project.item_mut(id) {
+                    let rel = it.rel(playhead);
+                    let to = (
+                        (f32::from(pos.x) - ox) / k - dx,
+                        (f32::from(pos.y) - oy) / k - dy,
+                    );
+                    let v = it.scale_toward(rel, corner, to);
+                    // Aggancio alla misura che riempie il canvas.
+                    let (w, h) = it.source.size();
+                    let (full, _, _) = fit_rect(w, h, cw, ch);
+                    let v = if (v - full).abs() * w as f32 * k < SNAP_PX {
+                        full
+                    } else {
+                        v
+                    };
+                    let (min, max) = Knob::Scale.range();
+                    it.set_scale_around(rel, v.clamp(min, max.max(full)), (-corner.0, -corner.1));
                 }
             }
             Drag::Volume { id, top } => {
@@ -2308,7 +2370,25 @@ impl Root {
                         .border_2()
                         .border_color(theme::bone())
                         .bg(theme::graphite()),
-                );
+                )
+                .children(CORNERS.map(|corner| {
+                    let (x, y) = corner_handle(it, k, it.rel(pos), corner, (bw, bh));
+                    let (cx, cy) = (g.bx + g.bw / 2.0, g.by + g.bh / 2.0);
+                    div()
+                        .absolute()
+                        .left(px(x - CORNER_HANDLE / 2.0))
+                        .top(px(y - CORNER_HANDLE / 2.0))
+                        .size(px(CORNER_HANDLE))
+                        .rounded(px(2.))
+                        .border_2()
+                        .border_color(theme::bone())
+                        .bg(theme::graphite())
+                        .cursor(if (x - cx) * (y - cy) > 0.0 {
+                            CursorStyle::ResizeUpLeftDownRight
+                        } else {
+                            CursorStyle::ResizeUpRightDownLeft
+                        })
+                }));
         }
         let transport = div()
             .flex()
@@ -3287,6 +3367,21 @@ fn sel_geometry(it: &Item, k: f32, rel: i64) -> SelGeometry {
         // (che taglia), si porta dentro il bordo alto.
         hy: (cy - d * c).max(ROT_HANDLE + 4.0),
     }
+}
+
+/// Lato delle maniglie agli angoli (px).
+const CORNER_HANDLE: f32 = 10.0;
+const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+
+/// Centro della maniglia di un angolo, in px dentro il canvas mostrato grande
+/// `size`. Fuori dal canvas non si vedrebbe: resta sul bordo.
+fn corner_handle(it: &Item, k: f32, rel: i64, corner: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    let (x, y) = it.corner_at(rel, corner);
+    let r = CORNER_HANDLE / 2.0;
+    (
+        (x * k).min(size.0 - r).max(r),
+        (y * k).min(size.1 - r).max(r),
+    )
 }
 
 fn stage_box(e: &EditorView) -> Option<(f32, f32, f32)> {
