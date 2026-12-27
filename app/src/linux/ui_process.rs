@@ -126,11 +126,13 @@ pub fn run() {
         },
     ));
     bridge.to_ui(UiEvent::Open);
-    crate::ui::run(bridge, rx, library, uploads.clone(), root);
+    crate::ui::run(bridge, rx, library.clone(), uploads.clone(), root);
     // Finestra chiusa: export e upload in corso finiscono prima di uscire.
     let mut waited = 0;
     while waited < 1800 && (uploads.busy() || crate::editor::export::busy()) {
         thread::sleep(Duration::from_secs(1));
         waited += 1;
     }
+    // Stelle, titoli, limite e link appena mandati: prima vanno nell'indice.
+    library.finish();
 }

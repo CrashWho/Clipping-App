@@ -102,6 +102,9 @@ impl DiskGuard {
             self.alert = None;
             return false;
         }
+        if let Some(a) = &mut self.alert {
+            *a = alert_text(free, clip);
+        }
         let show = (free < LOW && self.alert.is_none()) || (free < CRITICAL && saving);
         if show {
             self.alert = Some(alert_text(free, clip));
@@ -110,8 +113,10 @@ impl DiskGuard {
     }
 
     /// Dopo un salvataggio, con lo spazio misurato dal thread che ha salvato.
-    pub fn saved(&mut self, free: Option<u64>, cfg: &Config) -> Option<(String, String)> {
-        let free = free?;
+    /// Se la clip non è uscita (`ok` falso) conta solo un disco proprio pieno:
+    /// negli altri casi il motivo è un altro, e avvisa `tick`.
+    pub fn saved(&mut self, free: Option<u64>, ok: bool, cfg: &Config) -> Option<(String, String)> {
+        let free = free.filter(|f| ok || *f < CRITICAL)?;
         self.check(free, clip_bytes(cfg), true)
             .then(|| self.alert.clone())?
     }
@@ -179,7 +184,13 @@ mod tests {
         assert!(g.check(GB, CLIP, true));
         assert!(g.check(GB / 2, CLIP, true));
         assert!(g.current().unwrap().0.contains("512,0 MB"));
-        assert_eq!(g.saved(None, &Config::default()), None);
+        assert_eq!(g.saved(None, true, &Config::default()), None);
+        // Salvataggio fallito: con 9 GB liberi il motivo non è il disco.
+        let cfg = Config::default();
+        let mut g = DiskGuard::default();
+        assert_eq!(g.saved(Some(9 * GB), false, &cfg), None);
+        assert!(g.current().is_none(), "avviserà tick");
+        assert!(g.saved(Some(GB), false, &cfg).is_some());
     }
 
     #[test]

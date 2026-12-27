@@ -659,6 +659,12 @@ impl App {
             // Sta partendo: si collegherà da sola.
             return;
         }
+        // Chi pulisce non sa cosa si apre nella finestra: si ferma prima. Se
+        // era a metà, la prossima scansione rimette a posto l'indice.
+        if let Some(mut c) = self.tidy_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         // Stesso binario già montato (AppImage): niente secondo montaggio.
         let exe = std::env::current_exe().unwrap_or_else(|_| exe_path());
         match std::process::Command::new(exe).arg("--ui").spawn() {
@@ -1109,7 +1115,7 @@ impl App {
     }
 
     fn saved(&mut self, done: SaveDone) {
-        let low = self.disk.saved(done.free, &self.cfg);
+        let low = self.disk.saved(done.free, done.result.is_ok(), &self.cfg);
         match done.result {
             Ok(clip) => {
                 let secs = toast::clip_secs(clip.duration_us);
@@ -1131,7 +1137,13 @@ impl App {
             }
             Err(e) => {
                 log_msg(&format!("clip non salvata ({}): {e:#}", done.game));
-                self.feedback(Kind::Error, "Clip non salvata", &e);
+                if let Some((title, _)) = low {
+                    // Di solito è proprio il motivo.
+                    log_msg(&title);
+                    self.feedback_text(Kind::Error, "Clip non salvata", &title);
+                } else {
+                    self.feedback(Kind::Error, "Clip non salvata", &e);
+                }
             }
         }
         if let Some(engine) = &self.engine {

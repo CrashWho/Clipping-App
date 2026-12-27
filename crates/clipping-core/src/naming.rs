@@ -384,6 +384,29 @@ pub fn clip_path(
     candidate
 }
 
+/// Vero solo per i nomi scritti da [`clip_path`]:
+/// `<Gioco>/<Gioco>_AAAA-MM-GG_HH-MM-SS[_N].mp4`. Un video messo lì da altri,
+/// o una clip rinominata a mano, non lo è.
+pub fn is_clip_name(path: &Path) -> bool {
+    let part = |p: Option<&std::ffi::OsStr>| p.and_then(|s| s.to_str()).map(str::to_lowercase);
+    let (Some(dir), Some(stem)) = (
+        part(path.parent().and_then(Path::file_name)),
+        part(path.file_stem()),
+    ) else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix(&dir).and_then(|r| r.strip_prefix('_')) else {
+        return false;
+    };
+    const LEN: usize = 19; // AAAA-MM-GG_HH-MM-SS
+    let (Some(stamp), Some(tail)) = (rest.get(..LEN), rest.get(LEN..)) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").is_ok()
+        && (tail.is_empty() || tail.strip_prefix('_').is_some_and(digits))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +417,35 @@ mod tests {
             exe_path: PathBuf::from(exe),
             product_name: product.map(String::from),
             window_title: title.into(),
+        }
+    }
+
+    #[test]
+    fn only_our_names_are_clip_names() {
+        let at = NaiveDate::from_ymd_opt(2026, 12, 2)
+            .unwrap()
+            .and_hms_opt(19, 1, 5)
+            .unwrap();
+        let first = clip_path(Path::new("/c"), "Rainbow: Six_Siege", at, |_| false);
+        assert!(is_clip_name(&first), "{}", first.display());
+        let second = clip_path(Path::new("/c"), "R6", at, |p| {
+            !p.to_string_lossy().contains("_2.mp4")
+        });
+        assert!(is_clip_name(&second), "{}", second.display());
+        assert!(is_clip_name(Path::new("/c/r6/R6_2026-12-02_19-01-05.MP4")));
+        for n in [
+            "/v/Vacanze/IMG_001.mp4",
+            "/v/Vacanze/VID_2026-12-02_19-01-05.mp4",
+            "/c/R6/ace clutch.mp4",
+            "/c/R6/R6_2026-12-02_19-01-05 ace.mp4",
+            "/c/R6/R6_2026-12-02_19-01-05 2.mp4",
+            "/c/R6/R6_2026-12-02_19-01-05_x.mp4",
+            "/c/R6/ace R6_2026-12-02_19-01-05.mp4",
+            "/c/R6/R6_2026-99-02_19-01-05.mp4",
+            "/c/R6/R6_è.mp4",
+            "x.mp4",
+        ] {
+            assert!(!is_clip_name(Path::new(n)), "{n}");
         }
     }
 

@@ -213,6 +213,7 @@ impl Root {
 
     pub(super) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.settings.space.reload();
         self.multi.clear();
         self.sort_open = false;
         cx.notify();

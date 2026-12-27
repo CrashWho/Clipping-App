@@ -287,6 +287,9 @@ pub fn limit_note(p: &Plan, limit: u64, on: bool, first: Option<&str>) -> String
         return format!("{over} oltre, ma sono tutte clip da tenere: niente da eliminare");
     }
     let mut s = match (on, first) {
+        (true, Some(when)) if n == 1 => {
+            format!("{over} oltre: 1 clip in scadenza, eliminata {when}")
+        }
         (true, Some(when)) => {
             format!("{over} oltre: {n} clip in scadenza, le prime eliminate {when}")
         }

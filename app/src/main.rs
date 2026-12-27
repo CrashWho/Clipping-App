@@ -354,7 +354,8 @@ mod app {
             log_msg(&format!("avvio fallito: {e:#}"));
             return;
         }
-        crate::ui::run(bridge, rx, library, uploads, root);
+        crate::ui::run(bridge, rx, library.clone(), uploads, root);
+        library.finish();
     }
 
     /// Uploader per un lavoro: indirizzo e token letti ora.
@@ -1017,7 +1018,7 @@ mod app {
         }
 
         fn saved(&mut self, done: SaveDone) {
-            let low = self.disk.saved(done.free, &self.cfg);
+            let low = self.disk.saved(done.free, done.result.is_ok(), &self.cfg);
             match done.result {
                 Ok(clip) => {
                     let secs = toast::clip_secs(clip.duration_us);
@@ -1037,7 +1038,13 @@ mod app {
                 }
                 Err(e) => {
                     log_msg(&format!("clip non salvata ({}): {e:#}", done.game));
-                    self.feedback(Kind::Error, "Clip non salvata", &e);
+                    if let Some((title, _)) = low {
+                        // Di solito è proprio il motivo.
+                        log_msg(&title);
+                        self.feedback_text(Kind::Error, "Clip non salvata", &title);
+                    } else {
+                        self.feedback(Kind::Error, "Clip non salvata", &e);
+                    }
                 }
             }
             if let Some(engine) = &self.engine {

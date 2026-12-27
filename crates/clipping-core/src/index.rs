@@ -1,8 +1,9 @@
 //! Indice SQLite della libreria e riconciliazione con la cartella delle clip.
 
+use crate::cleanup::{marked, twin_key};
 use crate::library::{Clip, created_from_name, is_edited_name};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub use rusqlite::Error;
@@ -54,6 +55,16 @@ CREATE TABLE IF NOT EXISTS clips (
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+-- Clip sparite che l'utente aveva scelto: se il file torna (disco ricollegato,
+-- Cestino, altra cartella) ritrova stella, titolo e link.
+CREATE TABLE IF NOT EXISTS lost (
+    name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    title TEXT,
+    uploaded_url TEXT,
+    favorite INTEGER NOT NULL,
+    PRIMARY KEY (name, size_bytes)
 );
 ";
 /// Versione dello schema: 2 aggiunge `edited`, 3 `favorite` e `expires`.
@@ -366,7 +377,8 @@ impl Index {
 
     /// Accende la pulizia con quel limite, o la spegne togliendo le scadenze.
     pub fn set_cleanup(&self, gb: Option<u32>) -> Result<()> {
-        if gb.is_none() {
+        // Anche accendendola: una data rimasta da prima non è un avviso.
+        if gb.is_none() || self.cleanup()?.is_none() {
             self.db
                 .execute("UPDATE clips SET expires = NULL WHERE expires NOT NULL", [])?;
         }
@@ -391,18 +403,67 @@ impl Index {
         Ok(())
     }
 
-    pub fn remove(&self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+    /// Il file è sparito: la riga va via, ma stella, titolo e link restano da
+    /// parte per quando torna.
+    pub fn forget(&self, clip: &Clip) -> Result<()> {
+        if marked(clip) {
+            let (name, size) = twin_key(&clip.path, clip.size_bytes);
+            self.db.execute(
+                "INSERT OR REPLACE INTO lost (name, size_bytes, title, uploaded_url, favorite)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    name,
+                    size as i64,
+                    clip.title,
+                    clip.uploaded_url,
+                    clip.favorite
+                ],
+            )?;
+        }
+        self.remove(clip.id)
+    }
+
+    /// Ridà a una clip appena aggiunta quello che aveva prima di sparire.
+    fn recall(&self, id: i64, path: &Path, size: u64) -> Result<()> {
+        let (name, size) = twin_key(path, size);
+        let key = params![name, size as i64];
+        let found = self
+            .db
+            .query_row(
+                "SELECT title, uploaded_url, favorite FROM lost WHERE name = ?1 AND size_bytes = ?2",
+                key,
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((title, url, favorite)) = found {
+            self.db.execute(
+                "UPDATE clips SET title = ?2, uploaded_url = ?3, favorite = ?4 WHERE id = ?1",
+                params![id, title, url, favorite],
+            )?;
+            self.db
+                .execute("DELETE FROM lost WHERE name = ?1 AND size_bytes = ?2", key)?;
+        }
         Ok(())
     }
 
-    pub fn path_of(&self, id: i64) -> Result<Option<PathBuf>> {
-        self.db
-            .query_row("SELECT path FROM clips WHERE id = ?1", [id], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-            .map(|p| p.map(PathBuf::from))
+    /// Lo stesso file, in un altro posto: la riga resta con tutto il resto.
+    fn moved(&self, id: i64, path: &Path, game: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE clips SET path = ?2, game = ?3 WHERE id = ?1",
+            params![id, path_key(path), game],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn paths(&self) -> Result<HashSet<PathBuf>> {
@@ -490,22 +551,63 @@ pub fn reconcile(
 ) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let files = scan_files(root);
+    // Clip dell'indice per nome e peso, solo se c'è un file mai visto.
+    let mut known: Option<HashMap<(String, u64), Vec<Clip>>> = None;
     for (path, game) in &files {
         let size = std::fs::metadata(path).map(|m| m.len()).ok();
-        if size.is_some() && index.size_of(path)? == size {
+        let old = index.size_of(path)?;
+        if size.is_some() && old == size {
             continue;
         }
+        if old.is_none()
+            && let Some(size) = size
+        {
+            if known.is_none() {
+                let mut map: HashMap<_, Vec<Clip>> = HashMap::new();
+                for c in index.list()? {
+                    map.entry(twin_key(&c.path, c.size_bytes))
+                        .or_default()
+                        .push(c);
+                }
+                known = Some(map);
+            }
+            // Spostato, o la stessa cartella scritta in un altro modo: la riga
+            // segue il file con stella, titolo e link.
+            let twins = known
+                .as_mut()
+                .and_then(|k| k.get_mut(&twin_key(path, size)));
+            if let Some(twins) = twins
+                && let Some(i) = twins.iter().position(|c| same_file(&c.path, path))
+            {
+                index.moved(twins.remove(i).id, path, game)?;
+                continue;
+            }
+        }
         if let Some(meta) = probe(path) {
-            report.added.push(index.upsert(&meta, path, game)?);
+            let id = index.upsert(&meta, path, game)?;
+            if let (None, Some(size)) = (old, size) {
+                index.recall(id, path, size)?;
+            }
+            report.added.push(id);
         }
     }
     for clip in index.list()? {
         if is_gone(&clip.path) {
-            index.remove(clip.id)?;
+            index.forget(&clip)?;
             report.removed.push(clip.path);
         }
     }
     Ok(report)
+}
+
+/// `old` non c'è più, o è lo stesso file di `new` visto da un altro percorso.
+fn same_file(old: &Path, new: &Path) -> bool {
+    match old.try_exists() {
+        Ok(false) => true,
+        Ok(true) => std::fs::canonicalize(old)
+            .is_ok_and(|a| std::fs::canonicalize(new).is_ok_and(|b| a == b)),
+        Err(_) => false,
+    }
 }
 
 /// Il file non c'è più, ma la cartella che contiene quelle dei giochi sì.
@@ -677,6 +779,97 @@ mod tests {
         assert_eq!(reconcile(&idx, &root, &mut meta).unwrap().removed, vec![p]);
     }
 
+    /// Come `meta`, ma col peso vero del file (qui si riconosce da quello).
+    fn sized(p: &Path) -> Option<ClipMeta> {
+        Some(ClipMeta {
+            size_bytes: std::fs::metadata(p).ok()?.len(),
+            ..Default::default()
+        })
+    }
+
+    const NAME: &str = "R6_2026-12-02_10-00-00.mp4";
+
+    /// Indice con una clip preferita, rinominata e caricata.
+    fn chosen(name: &str) -> (Index, PathBuf, PathBuf) {
+        let base = tmpdir(name);
+        let root = base.join("clip");
+        std::fs::create_dir_all(root.join("R6")).unwrap();
+        std::fs::write(root.join("R6").join(NAME), b"video").unwrap();
+        let idx = Index::open_in_memory().unwrap();
+        let id = reconcile(&idx, &root, &mut sized).unwrap().added[0];
+        idx.set_favorite(&[id], true).unwrap();
+        idx.set_title(id, Some("Clutch")).unwrap();
+        idx.set_uploaded(id, Some("https://fs/w/1")).unwrap();
+        (idx, base, root)
+    }
+
+    fn still_chosen(idx: &Index, path: &Path) {
+        let v = idx.list().unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].path, path);
+        assert!(v[0].favorite && v[0].uploaded_url.is_some());
+        assert_eq!(v[0].title.as_deref(), Some("Clutch"));
+    }
+
+    #[test]
+    fn a_moved_clip_keeps_its_star() {
+        let (idx, base, root) = chosen("moved");
+        // Libreria spostata: la cartella vecchia resta, vuota.
+        let new = base.join("disco nuovo");
+        std::fs::create_dir_all(new.join("Siege")).unwrap();
+        let to = new.join("Siege").join(NAME);
+        std::fs::rename(root.join("R6").join(NAME), &to).unwrap();
+        let r = reconcile(&idx, &new, &mut sized).unwrap();
+        assert!(r.added.is_empty() && r.removed.is_empty());
+        still_chosen(&idx, &to);
+        assert_eq!(idx.list().unwrap()[0].game, "Siege");
+    }
+
+    #[test]
+    fn a_clip_that_comes_back_keeps_its_star() {
+        let (idx, base, root) = chosen("back");
+        let (at, away) = (root.join("R6").join(NAME), base.join("via.mp4"));
+        // Disco non montato: la cartella c'è ma è vuota.
+        std::fs::rename(&at, &away).unwrap();
+        assert_eq!(reconcile(&idx, &root, &mut sized).unwrap().removed.len(), 1);
+        assert!(idx.list().unwrap().is_empty());
+        std::fs::rename(&away, &at).unwrap();
+        reconcile(&idx, &root, &mut sized).unwrap();
+        still_chosen(&idx, &at);
+        // Un altro file con lo stesso nome non eredita niente.
+        std::fs::remove_file(&at).unwrap();
+        reconcile(&idx, &root, &mut sized).unwrap();
+        std::fs::write(&at, b"un altro video").unwrap();
+        reconcile(&idx, &root, &mut sized).unwrap();
+        assert!(!idx.list().unwrap()[0].favorite);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_same_folder_by_another_path_is_not_a_copy() {
+        let (idx, base, root) = chosen("link");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        reconcile(&idx, &link, &mut sized).unwrap();
+        still_chosen(&idx, &link.join("R6").join(NAME));
+    }
+
+    #[test]
+    fn turning_cleanup_on_drops_old_expiries() {
+        let (idx, _, _) = chosen("stale");
+        let id = idx.list().unwrap()[0].id;
+        let at = chrono::NaiveDateTime::default();
+        idx.set_expires(&[id], Some(at)).unwrap();
+        idx.set_cleanup(Some(50)).unwrap();
+        assert!(idx.get(id).unwrap().unwrap().expires.is_none());
+        idx.set_expires(&[id], Some(at)).unwrap();
+        idx.set_cleanup(Some(60)).unwrap();
+        assert!(
+            idx.get(id).unwrap().unwrap().expires.is_some(),
+            "già accesa"
+        );
+    }
+
     #[test]
     fn reconcile_skips_unprobeable_and_retries() {
         let root = tmpdir("retry");
@@ -705,7 +898,7 @@ mod tests {
         assert_eq!(c.title.as_deref(), Some("Base sul fiume"));
         assert_eq!(c.uploaded_url.as_deref(), Some("https://clip/w/1"));
         assert_eq!(c.size_bytes, 50);
-        assert_eq!(idx.path_of(id).unwrap(), Some(p));
+        assert_eq!(idx.get(id).unwrap().unwrap().path, p);
     }
 
     #[test]

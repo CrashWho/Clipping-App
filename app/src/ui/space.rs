@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use clipping_core::cleanup::{GB, Plan, Used, plan, roots, used_in_projects};
+use clipping_core::cleanup::{GB, Plan, Used, plan};
 use clipping_core::library::{Clip, fmt_day, fmt_size};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -46,7 +46,7 @@ impl Root {
         }
         view.seen = Some(clips.clone());
         let read = cx.background_executor().spawn(async move {
-            let used = used_in_projects(&roots(&clips, &root)).map_err(|e| e.to_string());
+            let used = Used::read(&clips, &root).map_err(|e| e.to_string());
             (used, crate::disk::free_bytes(&root))
         });
         cx.spawn(async move |this, cx| {
@@ -167,6 +167,7 @@ impl Root {
         let knob = self.knob(Knob::Cleanup, cx);
         let value: AnyElement = match &self.settings.editing {
             Some((Knob::Cleanup, input, _)) => div()
+                .w(px(84.))
                 .h(px(34.))
                 .px(px(10.))
                 .flex()
@@ -226,8 +227,8 @@ impl Root {
             line(
                 "Mai eliminate",
                 div().child(
-                    "Preferite, rinominate, caricate su Fireshare, usate in un progetto, \
-                     tagli ed export",
+                    "Preferite, rinominate, caricate su Fireshare, usate in un progetto, tagli, \
+                     export e video non registrati da Clipping",
                 ),
                 big(kept),
             ),
