@@ -32,6 +32,8 @@ const AUDIO_KEEP_US: i64 = 1_000_000;
 pub struct ExportJob {
     pub out: PathBuf,
     pub upload: bool,
+    /// File e nome del montaggio esportato.
+    pub montage: Option<(PathBuf, String)>,
     total_us: i64,
     progress: Arc<AtomicI64>,
     cancel: Arc<AtomicBool>,
@@ -71,6 +73,7 @@ impl ExportJob {
         codec: Codec,
         mbps: u32,
         upload: bool,
+        montage: Option<(PathBuf, String)>,
     ) -> Option<Arc<ExportJob>> {
         let mut slot = slot();
         if slot.is_some() {
@@ -113,6 +116,7 @@ impl ExportJob {
         let job = Arc::new(ExportJob {
             out,
             upload,
+            montage,
             total_us,
             progress,
             cancel,
@@ -346,11 +350,9 @@ fn run(
                         Source::Audio { stream, .. } => *stream,
                         _ => 0,
                     };
-                    asrc.entry(it.id).or_insert_with(|| ASrc::new(stream)).fill(
-                        it.source.path(),
-                        from,
-                        n,
-                    )
+                    asrc.entry(it.id)
+                        .or_insert_with(|| ASrc::new(stream))
+                        .fill_item(it, from, n)
                 });
                 for pk in a.encode(&mix, at)? {
                     writer.write(&pk)?;
@@ -376,4 +378,188 @@ fn run(
     writer.finish()?;
     progress.store(total, Ordering::Release);
     Ok(())
+}
+
+/// Prove vere, con encoder e compositor: servono `ffmpeg` nel PATH e una GPU
+/// (o lavapipe). `cargo test -p clipping export:: -- --ignored`.
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use clipping_core::montage::Piece;
+
+    use super::*;
+
+    const S: i64 = 1_000_000;
+
+    /// 4 s: nota a 440 Hz e immagine nera; fra 1 e 1,2 s la nota è forte e
+    /// l'immagine bianca.
+    fn clip(dir: &Path, name: &str, size: &str, fps: u32, tracks: usize) -> PathBuf {
+        let out = dir.join(name);
+        let mut c = Command::new("ffmpeg");
+        c.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+        c.arg(format!(
+            "color=black:s={size}:r={fps}:d=4,drawbox=c=white:t=fill:enable='gte(t,1)*lt(t,1.2)'"
+        ));
+        c.args(["-f", "lavfi", "-i"]).arg(
+            "aevalsrc='(0.1+0.6*gte(t,1)*lt(t,1.2))*sin(2*PI*440*t)|\
+             (0.1+0.6*gte(t,1)*lt(t,1.2))*sin(2*PI*440*t)':s=48000:d=4",
+        );
+        c.args(["-map", "0:v"]);
+        for _ in 0..tracks {
+            c.args(["-map", "1:a"]);
+        }
+        c.args(["-pix_fmt", "yuv420p", "-c:a", "aac"]).arg(&out);
+        assert!(c.status().unwrap().success());
+        out
+    }
+
+    struct Seen {
+        size: (u32, u32),
+        frames: usize,
+        /// Primo frame bianco e primo campione forte.
+        flash: Vec<i64>,
+        loud: Vec<i64>,
+        hz: f32,
+        dur_us: i64,
+    }
+
+    /// Esporta `p` e guarda cosa c'è nel file.
+    fn export(p: &Project, out: &Path) -> Seen {
+        run(
+            p,
+            out,
+            Codec::H264,
+            8,
+            &AtomicI64::new(0),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut r = Reader::open_with(out, None, true, AudioPick::Only(0)).unwrap();
+        let (mut frames, mut flash, mut loud) = (0, Vec::new(), Vec::new());
+        let (mut white, mut left, mut at0) = (false, Vec::new(), None);
+        loop {
+            match r.read().unwrap() {
+                Some(Sample::Video { pts_us, bgra }) => {
+                    frames += 1;
+                    let mid = (r.height / 2 * r.width + r.width / 2) as usize * 4;
+                    let on = bgra[mid] > 128;
+                    if on && !white {
+                        flash.push(pts_us);
+                    }
+                    white = on;
+                }
+                Some(Sample::Audio { pts_us, pcm, .. }) => {
+                    at0.get_or_insert(pts_us);
+                    left.extend(pcm.chunks(2).map(|f| f[0]));
+                }
+                None => break,
+            }
+        }
+        let time = |i: usize| at0.unwrap_or(0) + i as i64 * S / MIX_RATE as i64;
+        let mut last = usize::MAX;
+        for (i, s) in left.iter().enumerate() {
+            if s.abs() > 0.4 {
+                // Silenzio da più di mezzo secondo: un colpo nuovo.
+                if last == usize::MAX || i - last > 10_000 {
+                    loud.push(time(i));
+                }
+                last = i;
+            }
+        }
+        // Periodi della nota; la soglia lascia fuori il rumore dell'AAC.
+        let (mut ups, mut low) = (Vec::new(), false);
+        for (i, v) in left.iter().enumerate() {
+            if *v < -0.03 {
+                low = true;
+            } else if *v > 0.03 && low {
+                low = false;
+                ups.push(i);
+            }
+        }
+        Seen {
+            size: (r.width, r.height),
+            frames,
+            flash,
+            loud,
+            hz: (ups.len() - 1) as f32 * MIX_RATE as f32 / (ups[ups.len() - 1] - ups[0]) as f32,
+            dur_us: r.duration_us,
+        }
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("clipping-exp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    #[ignore = "servono ffmpeg e una GPU"]
+    fn speed_keeps_pitch_length_and_sync() {
+        let d = dir("speed");
+        let src = clip(&d, "a.mp4", "320x180", 30, 3);
+        for speed in [0.25f32, 0.5, 2.0, 4.0] {
+            let mut p = Project::from_clip(&src, 320, 180, 30, 4 * S, 3);
+            let id = p.tracks[0].items[0].id;
+            p.set_speed(id, speed).unwrap();
+            let seen = export(&p, &d.join("out.mp4"));
+            let dur = (4.0 * S as f32 / speed) as i64;
+            assert!(
+                (seen.dur_us - dur).abs() < 60_000,
+                "{speed}: {}",
+                seen.dur_us
+            );
+            assert!(
+                (seen.frames as i64 - dur * 30 / S).abs() <= 1,
+                "{speed}: {} frame",
+                seen.frames
+            );
+            assert!((seen.hz - 440.0).abs() < 6.0, "{speed}: {} Hz", seen.hz);
+            let at = (S as f32 / speed) as i64;
+            assert_eq!((seen.flash.len(), seen.loud.len()), (1, 1), "{speed}");
+            assert!(
+                (seen.flash[0] - at).abs() < 50_000,
+                "{speed}: {:?}",
+                seen.flash
+            );
+            // Entro 20 ms di file (l'AAC ne sfuma già una decina).
+            let near = 20_000 + (20_000.0 / speed) as i64;
+            assert!((seen.loud[0] - at).abs() < near, "{speed}: {:?}", seen.loud);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "servono ffmpeg e una GPU"]
+    fn montage_of_different_clips() {
+        let d = dir("montage");
+        let piece = |name: &str, size: (u32, u32), fps: u32, tracks: usize| Piece {
+            path: clip(&d, name, &format!("{}x{}", size.0, size.1), fps, tracks),
+            width: size.0,
+            height: size.1,
+            fps,
+            dur_us: 4 * S,
+            audio_tracks: tracks,
+        };
+        let p = Project::montage(
+            "M",
+            &[
+                piece("a.mp4", (320, 180), 30, 3),
+                piece("b.mp4", (640, 360), 60, 1),
+                piece("c.mp4", (200, 200), 24, 0),
+                piece("d.mp4", (320, 180), 60, 2),
+            ],
+        );
+        let seen = export(&p, &d.join("out.mp4"));
+        assert_eq!(seen.size, (640, 360));
+        assert!((seen.frames as i64 - 16 * 60).abs() <= 1, "{}", seen.frames);
+        let near = |v: &[i64], want: &[i64]| {
+            v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b * S).abs() < 60_000)
+        };
+        assert!(near(&seen.flash, &[1, 5, 9, 13]), "{:?}", seen.flash);
+        // La terza non ha audio.
+        assert!(near(&seen.loud, &[1, 5, 13]), "{:?}", seen.loud);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

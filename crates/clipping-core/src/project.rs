@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Versione del formato `.clipproj`.
-pub const VERSION: u32 = 2;
+/// Versione del formato `.clipproj` (3: velocità degli elementi e montaggi).
+pub const VERSION: u32 = 3;
 /// Passi di annulla tenuti in memoria.
 pub const MAX_UNDO: usize = 100;
 /// Durata di un'immagine incollata.
@@ -269,6 +269,17 @@ pub struct Item {
     /// Keyframe (v2), tempi dall'inizio dell'elemento.
     #[serde(default)]
     pub keys: Vec<crate::keys::Key>,
+    /// Velocità (v3): 0,5 = rallentato a metà. `dur_us` è già la durata sulla
+    /// timeline; nel file l'elemento copre `dur_us * speed`.
+    #[serde(default = "normal_speed")]
+    pub speed: f32,
+    /// Con velocità diversa da 1 l'audio tace, invece di seguirla.
+    #[serde(default)]
+    pub speed_mute: bool,
+}
+
+fn normal_speed() -> f32 {
+    1.0
 }
 
 impl Item {
@@ -290,7 +301,24 @@ impl Item {
             grade: Grade::default(),
             trans_in: None,
             keys: Vec::new(),
+            speed: 1.0,
+            speed_mute: false,
         }
+    }
+
+    /// Tempo nel file percorso in `us` di timeline.
+    pub fn to_src(&self, us: i64) -> i64 {
+        (us as f64 * f64::from(self.speed)).round() as i64
+    }
+
+    /// Tempo sulla timeline occupato da `us` di file.
+    pub fn to_timeline(&self, us: i64) -> i64 {
+        (us as f64 / f64::from(self.speed)).round() as i64
+    }
+
+    /// Alla velocità del file: niente da allungare o accorciare.
+    pub fn normal(&self) -> bool {
+        (self.speed - 1.0).abs() < 1e-3
     }
 
     pub fn end_us(&self) -> i64 {
@@ -299,7 +327,7 @@ impl Item {
 
     /// Tempo nel file al tempo `t` della timeline.
     pub fn src_time(&self, t: i64) -> i64 {
-        self.in_us + (t - self.start_us)
+        self.in_us + self.to_src(t - self.start_us)
     }
 
     /// Entro `margin` dall'elemento (per aprire per tempo le sorgenti).
@@ -333,7 +361,7 @@ pub struct Track {
 }
 
 impl Track {
-    fn new(kind: TrackKind, name: String) -> Track {
+    pub(crate) fn new(kind: TrackKind, name: String) -> Track {
         Track {
             kind,
             name,
@@ -374,6 +402,13 @@ pub struct Project {
     /// dalla timeline.
     #[serde(default)]
     pub media: Vec<PathBuf>,
+    /// Nome del montaggio; `None` nei progetti di una clip, che prendono il
+    /// nome da lei.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Ultimo file esportato da un montaggio (il suo nome può cambiare).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported: Option<PathBuf>,
 }
 
 /// Cartella dei progetti, dentro quella delle clip.
@@ -460,6 +495,8 @@ impl Project {
             tracks: vec![Track::new(TrackKind::Video, "V1".into())],
             next_id: 1,
             media: vec![path.to_path_buf()],
+            title: None,
+            exported: None,
         };
         let src = Source::Video {
             path: path.to_path_buf(),
@@ -498,7 +535,7 @@ impl Project {
         p
     }
 
-    fn take_id(&mut self) -> u64 {
+    pub(crate) fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -551,7 +588,7 @@ impl Project {
         let mut right = it.clone();
         right.id = new_id;
         right.start_us = at;
-        right.in_us += cut;
+        right.in_us += it.to_src(cut);
         right.dur_us -= cut;
         right.fade_in_us = 0;
         right.trans_in = None;
@@ -607,12 +644,12 @@ impl Project {
         let end = it.end_us();
         let mut lo = prev.max(0);
         if it.source.src_dur().is_some() {
-            lo = lo.max(it.start_us - it.in_us);
+            lo = lo.max(it.start_us - it.to_timeline(it.in_us));
         }
         let s = new_start.clamp(lo, end - f);
         let delta = s - it.start_us;
         it.start_us = s;
-        it.in_us += delta;
+        it.in_us = (it.in_us + it.to_src(delta)).max(0);
         it.dur_us = end - s;
         it.shift_keys(delta);
         self.prune_transitions();
@@ -626,7 +663,7 @@ impl Project {
         let it = self.item_mut(id).expect("elemento");
         let mut hi = next;
         if let Some(d) = it.source.src_dur() {
-            hi = hi.min(it.start_us + d - it.in_us);
+            hi = hi.min(it.start_us + it.to_timeline(d - it.in_us));
         }
         let e = new_end.clamp(it.start_us + f, hi.max(it.start_us + f));
         it.dur_us = e - it.start_us;
@@ -682,12 +719,11 @@ impl Project {
         let (Some(a), Some(b)) = (self.partner(id), self.item(id)) else {
             return 0;
         };
-        let tail = a
-            .source
-            .src_dur()
-            .map_or(i64::MAX / 4, |d| (d - a.in_us - a.dur_us).max(0));
+        let tail = a.source.src_dur().map_or(i64::MAX / 4, |d| {
+            a.to_timeline(d - a.in_us - a.to_src(a.dur_us)).max(0)
+        });
         let head = if b.source.src_dur().is_some() {
-            b.in_us.max(0)
+            b.to_timeline(b.in_us).max(0)
         } else {
             i64::MAX / 4
         };
@@ -743,7 +779,7 @@ impl Project {
 
     /// Dopo una modifica: via le transizioni senza più partner o maniglie,
     /// le altre accorciate al limite. Mai un elemento spostato.
-    fn prune_transitions(&mut self) {
+    pub(crate) fn prune_transitions(&mut self) {
         let ids: Vec<u64> = self
             .tracks
             .iter()
@@ -824,6 +860,7 @@ impl Project {
             (t.kind, t.muted, t.hidden).hash(&mut h);
             for i in &t.items {
                 (i.id, i.start_us, i.in_us, i.dur_us).hash(&mut h);
+                (i.speed.to_bits(), i.speed_mute).hash(&mut h);
                 i.source.path().hash(&mut h);
             }
         }
@@ -1045,7 +1082,7 @@ impl Project {
     pub fn load(path: &Path) -> std::io::Result<Project> {
         let data = std::fs::read(path)?;
         let mut p: Project = serde_json::from_slice(&data).map_err(std::io::Error::other)?;
-        // I campi nuovi hanno già i default: al salvataggio diventa v2.
+        // I campi nuovi hanno già i default: al salvataggio diventa v3.
         p.version = p.version.max(VERSION);
         Ok(p)
     }
@@ -1134,10 +1171,7 @@ impl Doc {
     }
 
     /// Applica `f`; se fallisce il progetto torna com'era e non resta un passo.
-    pub fn edit<T>(
-        &mut self,
-        f: impl FnOnce(&mut Project) -> Result<T, &'static str>,
-    ) -> Result<T, &'static str> {
+    pub fn edit<T, E>(&mut self, f: impl FnOnce(&mut Project) -> Result<T, E>) -> Result<T, E> {
         let before = self.project.clone();
         match f(&mut self.project) {
             Ok(v) => {
@@ -1171,10 +1205,23 @@ impl Doc {
         !self.redo.is_empty()
     }
 
+    /// Mette `p` al posto del progetto attuale, che restituisce. L'export
+    /// fatto nel frattempo resta fatto.
+    fn swap(&mut self, mut p: Project) -> Project {
+        p.exported = self.project.exported.clone();
+        std::mem::replace(&mut self.project, p)
+    }
+
+    /// Progetto prima della modifica in corso (l'ultimo `checkpoint`).
+    pub fn before(&self) -> Option<&Project> {
+        self.undo.last()
+    }
+
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
             Some(p) => {
-                self.redo.push(std::mem::replace(&mut self.project, p));
+                let now = self.swap(p);
+                self.redo.push(now);
                 true
             }
             None => false,
@@ -1184,7 +1231,8 @@ impl Doc {
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
             Some(p) => {
-                self.undo.push(std::mem::replace(&mut self.project, p));
+                let now = self.swap(p);
+                self.undo.push(now);
                 true
             }
             None => false,

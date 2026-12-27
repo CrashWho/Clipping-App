@@ -287,6 +287,14 @@ impl Item {
             .collect()
     }
 
+    /// La durata è cambiata di `ratio` volte con la velocità: i key restano
+    /// sullo stesso punto del video.
+    pub(crate) fn scale_keys(&mut self, ratio: f64) {
+        for k in &mut self.keys {
+            k.t_us = (k.t_us as f64 * ratio).round() as i64;
+        }
+    }
+
     /// L'inizio dell'elemento si è spostato di `delta`: i key restano fermi
     /// sul video.
     pub(crate) fn shift_keys(&mut self, delta: i64) {

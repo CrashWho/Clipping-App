@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clipping_core::keys::{Ease, Prop};
-use clipping_core::library::display_title;
+use clipping_core::library::{Clip, clip_label, display_title};
 use clipping_core::playback::{PEAK_US, fmt_tc, vol_to_y, y_to_vol};
 use clipping_core::project::{
     Align, Doc, Item, OpenError, Project, Source, TRANS_DEFAULT_US, TRANS_MAX_US, TRANS_MIN_US,
     TextStyle, TrackKind, TransKind, Transition, fit_rect, project_path, snap,
 };
 use clipping_core::scene::{hit_at, rotation_toward};
+use clipping_core::timeline::{SPEED_SNAPS, speed_from_fraction, speed_label, speed_to_fraction};
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardEntry, Context, CursorStyle, Entity,
     ExternalPaths, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
@@ -27,6 +28,7 @@ use gpui::{
 
 use super::input::{InputEvent, TextInput};
 use super::player::primary_button;
+use super::projects::ProjRef;
 use super::shell::{Page, Root, tip};
 use super::widgets::{dropdown, fraction_at, segmented_with, slider};
 use super::{Ui, theme};
@@ -41,6 +43,7 @@ actions!(
         EdPlay,
         EdSplit,
         EdDelete,
+        EdDuplicate,
         EdUndo,
         EdRedo,
         EdPaste,
@@ -57,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("s", EdSplit, c),
         KeyBinding::new("delete", EdDelete, c),
         KeyBinding::new("backspace", EdDelete, c),
+        KeyBinding::new("ctrl-d", EdDuplicate, c),
         KeyBinding::new("ctrl-z", EdUndo, c),
         KeyBinding::new("ctrl-y", EdRedo, c),
         KeyBinding::new("ctrl-shift-z", EdRedo, c),
@@ -313,6 +317,8 @@ enum Drag {
         dy: f32,
     },
     Knob(Knob),
+    /// Cursore della velocità.
+    Speed,
     /// Maniglia di rotazione nell'anteprima.
     Rotate(u64),
     /// Linea del volume di un elemento audio; `top` = bordo alto
@@ -324,7 +330,9 @@ enum Drag {
 }
 
 pub struct EditorView {
-    pub clip_id: i64,
+    /// Clip del progetto, o montaggio.
+    owner: ProjRef,
+    /// Per un montaggio la clip che avrebbe (vedi `montage::montage_clip`).
     clip_path: PathBuf,
     file: PathBuf,
     pub(super) doc: Doc,
@@ -364,6 +372,10 @@ pub struct EditorView {
     drag: Option<Drag>,
     changed_at: Option<Instant>,
     fitted: bool,
+    /// Nomi delle clip del progetto che sono in libreria.
+    names: HashMap<PathBuf, String>,
+    /// Perché l'ultima velocità provata col cursore non va.
+    speed_error: Option<String>,
 }
 
 impl EditorView {
@@ -390,7 +402,56 @@ impl EditorView {
     pub(super) fn clip_path(&self) -> &Path {
         &self.clip_path
     }
+
+    pub(super) fn is_montage(&self) -> bool {
+        matches!(self.owner, ProjRef::Montage(_))
+    }
+
+    /// File del progetto.
+    pub(super) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Nome di un file: quello della clip in libreria, se lo è.
+    fn name_of(&self, path: &Path) -> String {
+        self.names
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| file_name(path))
+    }
+
+    /// Nome di un elemento: il file, o la prima riga di un titolo.
+    fn label(&self, it: &Item) -> String {
+        match &it.source {
+            Source::Text { style, .. } => style.text.lines().next().unwrap_or("").to_string(),
+            s => self.name_of(s.path()),
+        }
+    }
+
+    /// Avviso di un comando con i nomi delle clip al posto dei file.
+    fn with_names(&self, msg: String) -> String {
+        self.names.iter().fold(msg, |m, (path, name)| {
+            m.replace(&format!("«{}»", file_name(path)), &format!("«{name}»"))
+        })
+    }
+
+    fn read_names(&mut self, clips: &[Clip]) {
+        let now = chrono::Local::now().naive_local();
+        self.names = self
+            .doc
+            .project
+            .media_files()
+            .into_iter()
+            .filter_map(|p| {
+                let c = clips.iter().find(|c| c.path == p)?;
+                Some((p, clip_label(c, now)))
+            })
+            .collect();
+    }
 }
+
+const NEWER: &str = "Il progetto è stato creato con una versione più nuova di Clipping: \
+                     aggiorna per aprirlo.";
 
 /// Schede del pannello Proprietà, come nel mockup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -399,6 +460,9 @@ enum PropsTab {
     Color,
     Audio,
 }
+
+/// Posto del cursore della velocità in `EditorView::knobs`.
+const SPEED_KEY: u8 = u8::MAX;
 
 fn knob_key(k: Knob) -> u8 {
     k as u8
@@ -417,6 +481,8 @@ fn display_order(p: &Project) -> Vec<usize> {
 /// Colore dell'elemento per tipo (dal mockup).
 /// Forma d'onda di un elemento audio: una barretta ogni 2 px, alta quanto
 /// il picco per il volume dell'elemento.
+///
+/// `zoom` = px per secondo di file (con la velocità già dentro).
 fn wave_canvas(peaks: Arc<Vec<u8>>, in_us: i64, volume: f32, zoom: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -531,17 +597,10 @@ fn chip(
         .child(label)
 }
 
-/// Nome di un elemento: il file, o la prima riga di un titolo.
-fn item_label(it: &Item) -> String {
+/// Colore di un elemento; `main` = è del video principale del progetto.
+fn item_color(it: &Item, main: bool) -> gpui::Rgba {
     match &it.source {
-        Source::Text { style, .. } => style.text.lines().next().unwrap_or("").to_string(),
-        s => file_name(s.path()),
-    }
-}
-
-fn item_color(it: &Item, main: &Path) -> gpui::Rgba {
-    match &it.source {
-        Source::Video { path, .. } if path == main => gpui::rgb(0x344766),
+        Source::Video { .. } if main => gpui::rgb(0x344766),
         Source::Video { .. } => gpui::rgb(0x563f80),
         Source::Image { .. } => gpui::rgb(0x285e66),
         Source::Text { .. } => gpui::rgb(0x5e4a63),
@@ -562,7 +621,12 @@ impl Root {
         else {
             return;
         };
-        if self.editor.as_ref().is_some_and(|e| e.clip_id == id) && self.page == Page::Editor {
+        if self.page == Page::Editor
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.owner == ProjRef::Clip(id))
+        {
             return;
         }
         self.close_player(window, cx);
@@ -582,12 +646,7 @@ impl Root {
             // Mai aprire un progetto vuoto al suo posto: il salvataggio
             // automatico cancellerebbe quello vero.
             Err(OpenError::Newer) => {
-                self.show_error(
-                    "Il progetto è stato creato con una versione più nuova di Clipping: \
-                     aggiorna per aprirlo."
-                        .into(),
-                    cx,
-                );
+                self.show_error(NEWER.into(), cx);
                 return;
             }
             Err(OpenError::Unreadable(why)) => {
@@ -603,15 +662,66 @@ impl Root {
                 return;
             }
         };
+        self.selected = Some(id);
+        self.show_editor(ProjRef::Clip(id), clip.path, file, project, window, cx);
+    }
+
+    /// Apre il montaggio salvato in `file`.
+    pub(super) fn open_montage(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = ProjRef::Montage(file.clone());
+        if self.page == Page::Editor && self.editor.as_ref().is_some_and(|e| e.owner == owner) {
+            return;
+        }
+        let Some(clip) = clipping_core::montage::clip_of_project(&file) else {
+            return;
+        };
+        self.close_player(window, cx);
+        self.close_editor(window, cx);
+        let project = match Project::open(&file) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                self.show_error("Il montaggio non c'è più.".into(), cx);
+                return;
+            }
+            Err(OpenError::Newer) => {
+                self.show_error(NEWER.into(), cx);
+                return;
+            }
+            Err(OpenError::Unreadable(why)) => {
+                crate::log_msg(&format!("progetto {}: {why}", file.display()));
+                self.show_error(
+                    "Il montaggio non si legge: il file è rovinato e non l'ho toccato.".into(),
+                    cx,
+                );
+                return;
+            }
+        };
+        self.show_editor(owner, clip, file, project, window, cx);
+    }
+
+    fn show_editor(
+        &mut self,
+        owner: ProjRef,
+        clip_path: PathBuf,
+        file: PathBuf,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let missing = project.missing_sources();
         let preview_h =
             clipping_core::config::Config::load(&crate::app::config_path()).editor_preview;
         let preview = Preview::new(&project, preview_width(preview_h));
         let focus = cx.focus_handle();
         focus.focus(window);
-        self.editor = Some(EditorView {
-            clip_id: id,
-            clip_path: clip.path.clone(),
+        let mut view = EditorView {
+            owner,
+            clip_path,
             file,
             doc: Doc::new(project),
             preview,
@@ -638,8 +748,11 @@ impl Root {
             drag: None,
             changed_at: None,
             fitted: false,
-        });
-        self.selected = Some(id);
+            names: HashMap::new(),
+            speed_error: None,
+        };
+        view.read_names(&cx.global::<Ui>().library.snapshot());
+        self.editor = Some(view);
         self.menu = None;
         self.page = Page::Editor;
         if !missing.is_empty() {
@@ -699,7 +812,11 @@ impl Root {
             cx.drop_image(img, Some(window));
         }
         if self.page == Page::Editor {
-            self.page = Page::Library;
+            self.page = if e.is_montage() {
+                Page::Projects
+            } else {
+                Page::Library
+            };
         }
         self.focus.focus(window);
         cx.notify();
@@ -790,6 +907,7 @@ impl Root {
     /// Dopo una modifica: anteprima aggiornata e salvataggio in arrivo.
     fn ed_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
+            e.read_names(&cx.global::<Ui>().library.snapshot());
             e.preview.set_project(&e.doc.project);
             e.changed_at = Some(Instant::now());
             if let Some(id) = e.selected
@@ -817,6 +935,180 @@ impl Root {
             Ok(()) => self.ed_changed(cx),
             Err(msg) => self.show_error(msg.to_string(), cx),
         }
+    }
+
+    /// Come `ed_edit`, per i comandi che spiegano da soli perché non vanno.
+    fn ed_try<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Project) -> Result<T, String>,
+    ) -> Option<T> {
+        let e = self.editor.as_mut()?;
+        match e.doc.edit(f) {
+            Ok(v) => {
+                self.ed_changed(cx);
+                Some(v)
+            }
+            Err(msg) => {
+                let msg = e.with_names(msg);
+                self.show_error(msg, cx);
+                None
+            }
+        }
+    }
+
+    fn on_ed_duplicate(&mut self, _: &EdDuplicate, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.editor.as_ref().map(EditorView::selection) else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let Some(new) = self.ed_try(cx, |p| p.duplicate(&sel)) else {
+            return;
+        };
+        // Scelte le copie di ciò che era scelto (non gli audio aggiunti).
+        if let Some(e) = self.editor.as_mut() {
+            let mut new = new.into_iter().take(sel.len());
+            e.selected = new.next();
+            e.also = new.collect();
+            e.sel_key = None;
+        }
+    }
+
+    fn ed_close_gaps(&mut self, cx: &mut Context<Self>) {
+        self.ed_try(cx, Project::close_gaps);
+    }
+
+    /// Velocità al punto `x` del cursore, sempre a partire da com'era il
+    /// progetto prima di toccarlo.
+    fn ed_drag_speed(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
+        let (Some(id), Some(b)) = (e.selected, e.knobs.get(&SPEED_KEY)) else {
+            return;
+        };
+        let speed = speed_from_fraction(fraction_at(b.get(), x));
+        let Some(mut p) = e.doc.before().cloned() else {
+            return;
+        };
+        // Un export può essere finito mentre si trascina.
+        p.exported.clone_from(&e.doc.project.exported);
+        if p.item(id).is_some_and(|it| it.speed == speed) {
+            // Tornato al punto di partenza: nessun passo di annulla.
+            e.speed_error = None;
+            e.doc.project = p;
+        } else {
+            match p.set_speed(id, speed) {
+                Ok(lead) => {
+                    // Audio più lungo del suo video: conta la parte sotto.
+                    if p.item(id).is_none_or(|it| it.speed != speed) {
+                        e.selected = Some(lead);
+                    }
+                    e.speed_error = None;
+                    e.doc.project = p;
+                }
+                // Resta l'ultima velocità buona; il motivo si dice alla fine.
+                Err(msg) => {
+                    e.speed_error = Some(e.with_names(msg));
+                    return;
+                }
+            }
+        }
+        e.preview.update_live(&e.doc.project);
+        e.changed_at = Some(Instant::now());
+        cx.notify();
+    }
+
+    fn ed_speed_section(&mut self, it: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let speed = it.speed;
+        let Some(e) = self.editor.as_mut() else {
+            return div().into_any_element();
+        };
+        let cell = e.knobs.entry(SPEED_KEY).or_default().clone();
+        let id = it.id;
+        let mut ticks = div()
+            .relative()
+            .h(px(16.))
+            .text_size(px(11.))
+            .text_color(theme::dim());
+        for s in SPEED_SNAPS {
+            let f = speed_to_fraction(s);
+            // Etichette centrate sul loro punto, tranne ai due estremi.
+            let t = div().absolute().w(px(40.));
+            let t = if f <= 0.0 {
+                t.left_0()
+            } else if f >= 1.0 {
+                t.right_0().text_right()
+            } else {
+                t.left(gpui::relative(f)).ml(px(-20.)).text_center()
+            };
+            ticks = ticks.child(t.child(speed_label(s)));
+        }
+        let mut col = div()
+            .pt(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_end()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Velocità"))
+                    .child(
+                        div()
+                            .font_family(theme::DISPLAY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(28.))
+                            .line_height(px(32.))
+                            .child(speed_label(it.speed)),
+                    ),
+            )
+            .child(slider(
+                "ed-speed",
+                speed_to_fraction(it.speed),
+                cell,
+                move |this: &mut Root, x, clicks, cx| {
+                    if clicks >= 2 {
+                        if let Some(e) = this.editor.as_mut() {
+                            e.drag = None;
+                        }
+                        if speed != 1.0 {
+                            this.ed_try(cx, |p| p.set_speed(id, 1.0));
+                        }
+                        return;
+                    }
+                    if let Some(e) = this.editor.as_mut() {
+                        e.doc.checkpoint();
+                        e.drag = Some(Drag::Speed);
+                    }
+                    this.ed_drag_speed(x, cx);
+                },
+                cx,
+            ))
+            .child(ticks);
+        if !it.normal() {
+            col = col.child(
+                div()
+                    .pt(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Audio")
+                    .child(super::widgets::segmented(
+                        "ed-speed-audio",
+                        &[(false, "Naturale".into()), (true, "Muto".into())],
+                        it.speed_mute,
+                        move |this, mute, cx| {
+                            this.ed_try(cx, |p| p.set_speed_mute(id, mute));
+                        },
+                        cx,
+                    )),
+            );
+        }
+        col.into_any_element()
     }
 
     fn on_ed_play(&mut self, _: &EdPlay, _: &mut Window, cx: &mut Context<Self>) {
@@ -1612,6 +1904,10 @@ impl Root {
                 self.ed_set_knob(k, pos.x, cx);
                 return;
             }
+            Drag::Speed => {
+                self.ed_drag_speed(pos.x, cx);
+                return;
+            }
             Drag::Rotate(id) => {
                 let Some((ox, oy, k)) = stage_box(e) else {
                     return;
@@ -1649,7 +1945,11 @@ impl Root {
             && !matches!(d, Drag::Playhead)
         {
             e.doc.drop_noop();
+            let why = e.speed_error.take();
             self.ed_changed(cx);
+            if let Some(why) = why {
+                self.show_error(why, cx);
+            }
         }
     }
 
@@ -1670,7 +1970,7 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_editor(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.editor.as_mut() else {
             return div().into_any_element();
         };
@@ -1685,16 +1985,25 @@ impl Root {
             .library
             .snapshot()
             .iter()
-            .find(|c| c.id == e.clip_id)
+            .find(|c| e.owner == ProjRef::Clip(c.id))
             .cloned();
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
         };
         let p = &e.doc.project;
-        let title = clip.as_ref().map(display_title).unwrap_or_default();
+        let montage = e.is_montage();
+        let title = match &p.title {
+            Some(t) => t.clone(),
+            None => clip.as_ref().map(display_title).unwrap_or_default(),
+        };
+        let what = if montage {
+            format!("{} clip", p.clip_count())
+        } else {
+            clip.as_ref().map(|c| c.game.clone()).unwrap_or_default()
+        };
         let sub = format!(
             "{}, {}x{} {} fps, {}",
-            clip.as_ref().map(|c| c.game.as_str()).unwrap_or(""),
+            what,
             p.width,
             p.height,
             p.fps,
@@ -1709,9 +2018,17 @@ impl Root {
             .border_b_1()
             .border_color(theme::line())
             .child(
-                ghost("ed-back", "back", Some("Libreria"))
-                    .tooltip(tip("Torna alla libreria (Esc). Il progetto è già salvato."))
-                    .on_click(cx.listener(|this, _, w, cx| this.close_editor(w, cx))),
+                ghost(
+                    "ed-back",
+                    "back",
+                    Some(if montage { "Progetti" } else { "Libreria" }),
+                )
+                .tooltip(tip(if montage {
+                    "Torna ai progetti (Esc). Il montaggio è già salvato."
+                } else {
+                    "Torna alla libreria (Esc). Il progetto è già salvato."
+                }))
+                .on_click(cx.listener(|this, _, w, cx| this.close_editor(w, cx))),
             )
             .child(
                 div()
@@ -1768,6 +2085,7 @@ impl Root {
             .on_action(cx.listener(Self::on_ed_play))
             .on_action(cx.listener(Self::on_ed_split))
             .on_action(cx.listener(Self::on_ed_delete))
+            .on_action(cx.listener(Self::on_ed_duplicate))
             .on_action(cx.listener(Self::on_ed_undo))
             .on_action(cx.listener(Self::on_ed_redo))
             .on_action(cx.listener(Self::on_ed_paste))
@@ -1780,7 +2098,7 @@ impl Root {
             .flex_col()
             .child(top)
             .child(body)
-            .child(self.ed_timeline(cx))
+            .child(self.ed_timeline(window, cx))
             .into_any_element()
     }
 
@@ -1807,7 +2125,8 @@ impl Root {
             let missing = !path.exists();
             let add = path.clone();
             let gone = path.clone();
-            let name = file_name(&path);
+            let label = e.name_of(&path);
+            let name = label.clone();
             list = list.child(
                 div()
                     .id(("ed-media-file", n))
@@ -1865,13 +2184,13 @@ impl Root {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .truncate()
+                            .line_clamp(2)
                             .text_color(if missing {
                                 theme::danger()
                             } else {
                                 theme::bone()
                             })
-                            .child(file_name(&path)),
+                            .child(label),
                     )
                     .child(
                         div()
@@ -2089,6 +2408,7 @@ impl Root {
                 ),
             );
         };
+        let label = e.label(&it);
         let track = e
             .doc
             .project
@@ -2182,7 +2502,7 @@ impl Root {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
-                            .child(item_label(&it)),
+                            .child(label),
                     )
                     .child(div().text_color(theme::dim()).child(format!("su {track}"))),
             )
@@ -2206,6 +2526,9 @@ impl Root {
                     .child(field("X", format!("{:.0} px", it.value_at(Prop::X, rel))))
                     .child(field("Y", format!("{:.0} px", it.value_at(Prop::Y, rel)))),
             );
+        }
+        if tab == PropsTab::Element && Project::has_speed(&it) {
+            col = col.child(self.ed_speed_section(&it, cx));
         }
         if tab == PropsTab::Element {
             if let Source::Text { style, .. } = &it.source {
@@ -2355,7 +2678,7 @@ impl Root {
         props_scroll(col)
     }
 
-    fn ed_timeline(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn ed_timeline(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
         };
@@ -2401,6 +2724,10 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| this.ed_set_preview_res(h, cx))),
             );
         }
+        let main = p.tracks.iter().position(|x| x.kind == TrackKind::Video);
+        let gaps = main.is_some_and(|t| !p.gaps(t).is_empty());
+        // Finestra stretta: via i suggerimenti dei tasti, così la riga ci sta.
+        let keys = f32::from(window.viewport_size().width) >= 1120.0;
         let tools = div()
             .flex()
             .items_center()
@@ -2409,15 +2736,32 @@ impl Root {
             .child(
                 secondary("ed-split", "Dividi")
                     .gap(px(8.))
-                    .child(super::shell::kbd_plain("S"))
+                    .when(keys, |d| d.child(super::shell::kbd_plain("S")))
                     .on_click(cx.listener(|this, _, w, cx| this.on_ed_split(&EdSplit, w, cx))),
+            )
+            .child(
+                secondary("ed-dup", "Duplica")
+                    .gap(px(8.))
+                    .when(keys, |d| d.child(super::shell::kbd_plain("Ctrl+D")))
+                    .when(e.selected.is_none(), |d| d.opacity(0.4))
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.on_ed_duplicate(&EdDuplicate, w, cx)),
+                    ),
             )
             .child(
                 secondary("ed-del", "Elimina")
                     .gap(px(8.))
-                    .child(super::shell::kbd_plain("Canc"))
+                    .when(keys, |d| d.child(super::shell::kbd_plain("Canc")))
                     .when(e.selected.is_none(), |d| d.opacity(0.4))
                     .on_click(cx.listener(|this, _, w, cx| this.on_ed_delete(&EdDelete, w, cx))),
+            )
+            .child(
+                secondary("ed-gaps", "Chiudi i buchi")
+                    .when(!gaps, |d| d.opacity(0.4))
+                    .when(gaps, |d| {
+                        d.tooltip(tip("Toglie tutti gli spazi vuoti da V1"))
+                            .on_click(cx.listener(|this, _, _, cx| this.ed_close_gaps(cx)))
+                    }),
             )
             .child(div().flex_1())
             .child(
@@ -2455,7 +2799,6 @@ impl Root {
             .flex_col()
             .gap(px(ROW_GAP))
             .pt(px(RULER_H + ROW_GAP));
-        let main = p.tracks.iter().position(|x| x.kind == TrackKind::Video);
         for &ti in &order {
             let t = &p.tracks[ti];
             let removable = Some(ti) != main;
@@ -2616,7 +2959,7 @@ impl Root {
                         .get(&(path.clone(), *stream))
                         .cloned()
                         .flatten()
-                        .map(|peaks| wave_canvas(peaks, it.in_us, it.volume, zoom)),
+                        .map(|peaks| wave_canvas(peaks, it.in_us, it.volume, zoom / it.speed)),
                     _ => None,
                 };
                 lane = lane.child(
@@ -2632,7 +2975,11 @@ impl Root {
                         .flex()
                         .items_center()
                         .overflow_hidden()
-                        .bg(item_color(it, &e.clip_path))
+                        .bg(item_color(
+                            it,
+                            it.source.file() == Some(&e.clip_path)
+                                || (e.is_montage() && Some(ti) == main),
+                        ))
                         .when(t.hidden || t.muted, |d| d.opacity(0.45))
                         .when(sel, |d| d.border_2().border_color(theme::bone()))
                         .when(missing, |d| {
@@ -2642,7 +2989,21 @@ impl Root {
                         .text_color(gpui::white())
                         .cursor(CursorStyle::OpenHand)
                         .when_some(wave, |d, w| d.child(w))
-                        .child(div().truncate().child(item_label(it)))
+                        .child(div().flex_1().min_w_0().truncate().child(e.label(it)))
+                        .when(!it.normal() && x1 - x0 >= 44.0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .ml(px(6.))
+                                    .px(px(7.))
+                                    .rounded_full()
+                                    .bg(theme::bone())
+                                    .text_color(theme::graphite())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(px(16.))
+                                    .child(speed_label(it.speed)),
+                            )
+                        })
                         .when(has_audio(it), |d| {
                             // Linea del volume: si trascina su e giù.
                             let y = vol_to_y(it.volume, ROW_H - 2.0 * ITEM_PAD);
@@ -2678,6 +3039,45 @@ impl Root {
                                 .cursor(CursorStyle::ResizeLeftRight)
                         })),
                 );
+            }
+            // Buchi fra due elementi di una traccia video.
+            if t.kind == TrackKind::Video {
+                for (a, b) in p.gaps(ti).into_iter().filter(|g| g.0 > 0) {
+                    let (x0, x1) = (us_to_x(a, zoom, scroll), us_to_x(b, zoom, scroll));
+                    let w = x1 - x0 - 4.0;
+                    if x1 < 0.0 || x0 > lanes_w || w < 8.0 {
+                        continue;
+                    }
+                    lane = lane.child(
+                        div()
+                            .id(SharedString::from(format!("ed-gap-{ti}-{a}")))
+                            .absolute()
+                            .top(px(2.))
+                            .bottom(px(2.))
+                            .left(px(x0 + 2.0))
+                            .w(px(w))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(theme::line_strong())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::bone()))
+                            .when(w >= 74.0, |d| d.child("Chiudi buco"))
+                            .when(w < 74.0, |d| d.tooltip(tip("Chiudi buco")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ed_try(cx, |p| p.close_gap(a, b));
+                            })),
+                    );
+                }
             }
             // Segni delle transizioni sul taglio: clic = sceglie l'elemento B.
             for it in &t.items {

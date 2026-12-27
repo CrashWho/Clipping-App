@@ -220,6 +220,13 @@ impl Root {
             }
             _ => format!("{} clip spostate nel Cestino", ids.len()),
         };
+        let msg = match (self.projects_using(&ids, cx), ids.len()) {
+            (0, _) => msg,
+            (1, 1) => format!("{msg}. Un altro progetto la usa: lì mancherà."),
+            (n, 1) => format!("{msg}. Altri {n} progetti la usano: lì mancherà."),
+            (1, _) => format!("{msg}. Un altro progetto ne usa qualcuna: lì mancherà."),
+            (n, _) => format!("{msg}. Altri {n} progetti ne usano qualcuna: lì mancherà."),
+        };
         if self.selected.is_some_and(|s| ids.contains(&s)) {
             self.selected = None;
         }
@@ -297,7 +304,7 @@ impl Root {
             })
             .child(
                 div()
-                    .when(inline, |d| d.truncate())
+                    .when(inline, |d| d.line_clamp(2))
                     .text_color(if n.title.is_some() {
                         theme::muted()
                     } else {

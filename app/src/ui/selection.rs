@@ -6,14 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, KeyBinding, Modifiers,
     ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Window, actions, div,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, svg,
 };
+
+use clipping_core::library::Clip;
+use clipping_core::montage::{self, Piece};
+use clipping_core::project::{Project, project_path};
 
 use super::shell::{Page, Root};
 use super::{Ui, theme};
 use crate::ui_logic::{grid_step, id_range, toggle_id};
 
-actions!(library, [SelLeft, SelRight, SelUp, SelDown]);
+actions!(library, [SelLeft, SelRight, SelUp, SelDown, MakeMontage]);
 
 /// Come le altre scorciatoie della libreria: fuori dai campi di testo.
 const KEYS: &str = "Library && !TextInput && !HotkeyCapture && !Player && !Editor";
@@ -24,6 +28,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", SelRight, Some(KEYS)),
         KeyBinding::new("up", SelUp, Some(KEYS)),
         KeyBinding::new("down", SelDown, Some(KEYS)),
+        KeyBinding::new("m", MakeMontage, Some(KEYS)),
     ]);
 }
 
@@ -172,6 +177,77 @@ impl Root {
         self.open_upload_dialog_for(ids, cx);
     }
 
+    pub(super) fn on_montage_key(
+        &mut self,
+        _: &MakeMontage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.page, Page::Home | Page::Library | Page::Uploaded)
+            || self.upload_dlg.is_some()
+            || self.props.is_some()
+            || self.rename.is_some()
+        {
+            return;
+        }
+        if self.multi.len() < 2 {
+            self.show_info(
+                "Per un montaggio scegli almeno due clip: Ctrl+clic le aggiunge.".into(),
+                cx,
+            );
+            return;
+        }
+        self.make_montage(window, cx);
+    }
+
+    /// Le clip scelte in fila, dalla più vecchia, in un progetto nuovo.
+    fn make_montage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = cx.global::<Ui>();
+        let root = ui.root.clone();
+        let mut clips: Vec<Clip> = ui
+            .library
+            .snapshot()
+            .iter()
+            .filter(|c| self.multi.contains(&c.id))
+            .cloned()
+            .collect();
+        clips.sort_by_key(|c| (c.created, c.id));
+        let pieces: Vec<Piece> = clips
+            .iter()
+            .filter(|c| c.duration_ms > 0 && c.path.exists())
+            .map(|c| Piece {
+                path: c.path.clone(),
+                width: c.width,
+                height: c.height,
+                fps: c.fps,
+                dur_us: c.duration_ms as i64 * 1000,
+                audio_tracks: c.audio_tracks as usize,
+            })
+            .collect();
+        if pieces.len() < 2 {
+            self.show_error(
+                "Per un montaggio servono almeno due clip ancora sul disco.".into(),
+                cx,
+            );
+            return;
+        }
+        let root = montage::root_for(&pieces, &root);
+        let name = montage::new_name(
+            &root,
+            chrono::Local::now().date_naive(),
+            self.projects.removed_file(),
+        );
+        let file = project_path(&montage::montage_clip(&root, &name));
+        if let Err(e) = Project::montage(&name, &pieces).save(&file) {
+            self.show_error(format!("Montaggio non salvato: {e}"), cx);
+            return;
+        }
+        self.menu = None;
+        self.clear_multi(cx);
+        self.projects_changed();
+        self.open_montage(file, window, cx);
+    }
+
     /// Barra in basso con il numero di clip scelte e le azioni.
     pub(super) fn render_selection_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.many() {
@@ -179,6 +255,7 @@ impl Root {
         }
         let n = self.multi.len();
         let ready = cx.global::<Ui>().fireshare_ready;
+        let montage = n >= 2;
         let action = |id: &'static str, label: &'static str, key: &'static str, on_light: bool| {
             div()
                 .id(id)
@@ -190,6 +267,15 @@ impl Root {
                 .gap(px(8.))
                 .cursor_pointer()
                 .font_weight(FontWeight::MEDIUM)
+                .when(id == "sel-montage", |d| {
+                    d.child(
+                        svg()
+                            .path(theme::icon("columns"))
+                            .size(px(16.))
+                            .flex_none()
+                            .text_color(theme::graphite()),
+                    )
+                })
                 .child(label)
                 .child(
                     div()
@@ -230,12 +316,29 @@ impl Root {
                                 format!("{n} clip scelte")
                             },
                         ))
-                        .when(ready, |d| {
+                        .when(montage, |d| {
                             d.child(
-                                action("sel-upload", "Carica", "U", true)
+                                action("sel-montage", "Crea montaggio", "M", true)
                                     .bg(theme::bone())
                                     .text_color(theme::graphite())
                                     .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.make_montage(window, cx)
+                                    })),
+                            )
+                        })
+                        .when(ready, |d| {
+                            d.child(
+                                // Un solo tasto chiaro: il montaggio, se si può.
+                                action("sel-upload", "Carica", "U", !montage)
+                                    .when(!montage, |d| {
+                                        d.bg(theme::bone())
+                                            .text_color(theme::graphite())
+                                            .hover(|s| s.opacity(0.9))
+                                    })
+                                    .when(montage, |d| {
+                                        d.bg(theme::surf()).hover(|s| s.bg(theme::line()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.upload_many(cx))),
                             )
                         })

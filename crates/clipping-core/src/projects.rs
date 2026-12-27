@@ -56,6 +56,12 @@ pub struct Summary {
     pub images: usize,
     pub audios: usize,
     pub missing: Vec<PathBuf>,
+    /// File usati, compresi quelli solo nei media.
+    pub files: Vec<PathBuf>,
+    /// Nome del montaggio; `None` per il progetto di una clip.
+    pub title: Option<String>,
+    /// Clip diverse in timeline, nell'ordine in cui si vedono.
+    pub clips: Vec<PathBuf>,
     pub export: ExportState,
 }
 
@@ -70,18 +76,26 @@ pub fn lanes(p: &Project, main: &Path) -> Vec<Vec<Block>> {
         .rev()
         .collect();
     order.extend((0..p.tracks.len()).filter(|&i| p.tracks[i].kind == TrackKind::Audio));
+    // In un montaggio le clip in fila sono tutte principali.
+    let montage = p
+        .title
+        .as_ref()
+        .and_then(|_| p.tracks.iter().position(|t| t.kind == TrackKind::Video));
     order
         .into_iter()
-        .map(|i| &p.tracks[i])
-        .filter(|t| !t.items.is_empty())
+        .map(|i| (Some(i) == montage, &p.tracks[i]))
+        .filter(|(_, t)| !t.items.is_empty())
         .take(MAX_LANES)
-        .map(|t| {
+        .map(|(row, t)| {
             t.items
                 .iter()
                 .map(|it| Block {
                     start: it.start_us as f32 / dur,
                     len: it.dur_us as f32 / dur,
-                    swatch: swatch(&it.source, main),
+                    swatch: match &it.source {
+                        Source::Video { .. } if row => Swatch::Main,
+                        s => swatch(s, main),
+                    },
                     missing: it.source.file().is_some_and(|f| !f.exists()),
                 })
                 .collect()
@@ -165,19 +179,59 @@ pub fn summarize(clip: &Path) -> Option<Summary> {
     let file = project_path(clip);
     let modified = std::fs::metadata(&file).ok()?.modified().ok()?;
     let p = Project::load(&file).ok()?;
+    let export = export_state(modified, latest_export(clip));
+    Some(summary(p, clip, file, modified, export))
+}
+
+/// Riassunto del montaggio salvato in `file`.
+pub fn summarize_montage(file: &Path) -> Option<Summary> {
+    let clip = crate::montage::clip_of_project(file)?;
+    let modified = std::fs::metadata(file).ok()?.modified().ok()?;
+    let mut p = Project::load(file).ok()?;
+    // Un progetto finito qui senza nome si chiama come il suo file.
+    if p.title.is_none() {
+        p.title = Some(file.file_stem()?.to_string_lossy().into_owned());
+    }
+    let export = p.exported.as_ref().and_then(|out| {
+        let meta = std::fs::metadata(out).ok()?;
+        Some((out.clone(), meta.modified().ok()?, meta.len()))
+    });
+    let export = export_state(modified, export);
+    Some(summary(p, &clip, file.to_path_buf(), modified, export))
+}
+
+fn summary(
+    p: Project,
+    clip: &Path,
+    file: PathBuf,
+    modified: SystemTime,
+    export: ExportState,
+) -> Summary {
     let items = || p.tracks.iter().flat_map(|t| t.items.iter());
     let count = |f: fn(&Source) -> bool| items().filter(|i| f(&i.source)).count();
-    Some(Summary {
+    let main = p.tracks.iter().find(|t| t.kind == TrackKind::Video);
+    let mut clips: Vec<PathBuf> = Vec::new();
+    for it in main.iter().flat_map(|t| &t.items) {
+        if let Source::Video { path, .. } = &it.source
+            && !clips.contains(path)
+        {
+            clips.push(path.clone());
+        }
+    }
+    Summary {
         dur_us: p.duration_us(),
         lanes: lanes(&p, clip),
         videos: count(|s| matches!(s, Source::Video { .. })),
         images: count(|s| matches!(s, Source::Image { .. })),
         audios: count(|s| matches!(s, Source::Audio { .. })),
         missing: p.missing_sources(),
-        export: export_state(modified, latest_export(clip)),
+        files: p.media_files(),
+        clips,
+        title: p.title,
+        export,
         file,
         modified,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -274,5 +328,49 @@ mod tests {
         assert_eq!((s.videos, s.images, s.audios), (1, 0, 1));
         assert!(s.missing.is_empty());
         assert_eq!(s.export, ExportState::Never);
+    }
+
+    #[test]
+    fn montage_summary_and_export() {
+        use crate::montage::{Piece, montage_clip, patch};
+        let d = tmpdir("montage");
+        let mut pieces = Vec::new();
+        for (game, n) in [("R6", "a.mp4"), ("OW", "b.mp4")] {
+            std::fs::create_dir_all(d.join(game)).unwrap();
+            let path = d.join(game).join(n);
+            std::fs::write(&path, b"x").unwrap();
+            pieces.push(Piece {
+                path,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                dur_us: 5_000_000,
+                audio_tracks: 1,
+            });
+        }
+        let file = project_path(&montage_clip(&d, "Montaggio 27 dic"));
+        Project::montage("Clutch", &pieces).save(&file).unwrap();
+        let s = summarize_montage(&file).unwrap();
+        assert_eq!(s.title.as_deref(), Some("Clutch"));
+        assert_eq!((s.videos, s.audios, s.clips.len()), (2, 2, 2));
+        assert_eq!(s.lanes[0][1].swatch, Swatch::Main);
+        assert_eq!(s.export, ExportState::Never);
+
+        let out = d.join("Montaggi").join("Clutch.mp4");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&out, b"video").unwrap();
+        patch(&file, |p| p.exported = Some(out.clone())).unwrap();
+        assert!(matches!(
+            summarize_montage(&file).unwrap().export,
+            ExportState::Done { bytes: 5, .. }
+        ));
+        // Clip eliminata: il montaggio resta e lo segnala.
+        std::fs::remove_file(&pieces[0].path).unwrap();
+        assert_eq!(
+            summarize_montage(&file).unwrap().missing,
+            [pieces[0].path.clone()]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

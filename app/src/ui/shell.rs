@@ -493,7 +493,7 @@ impl Root {
         match self.page.clone() {
             Page::Settings => self.render_settings(cx),
             Page::Player => self.render_player(cx),
-            Page::Editor => self.render_editor(cx),
+            Page::Editor => self.render_editor(window, cx),
             Page::Home => super::home::render(self, window, cx),
             Page::Projects => self.render_projects(window, cx),
             _ => super::grid::render(self, window, cx),
@@ -758,6 +758,7 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_sel_right))
             .on_action(cx.listener(Self::on_sel_up))
             .on_action(cx.listener(Self::on_sel_down))
+            .on_action(cx.listener(Self::on_montage_key))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 this.settings_mouse_move(ev.position.x, ev.dragging(), cx);
                 this.player_mouse_move(ev.position.x, ev.dragging(), cx);

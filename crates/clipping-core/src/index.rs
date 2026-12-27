@@ -323,11 +323,19 @@ impl Index {
                 edited
             ],
         )?;
-        self.db.query_row(
-            "SELECT id FROM clips WHERE path = ?1",
-            [path_key(path)],
-            |r| r.get(0),
-        )
+        self.id_of(path)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// Id della clip in `path`.
+    pub fn id_of(&self, path: &Path) -> Result<Option<i64>> {
+        self.db
+            .query_row(
+                "SELECT id FROM clips WHERE path = ?1",
+                [path_key(path)],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     pub fn set_title(&self, id: i64, title: Option<&str>) -> Result<()> {

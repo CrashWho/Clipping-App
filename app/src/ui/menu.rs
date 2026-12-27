@@ -153,7 +153,9 @@ impl Root {
             id,
             path: clip.path.clone(),
             title,
-            game: Some(clip.game.clone()).filter(|g| !g.is_empty()),
+            // "Montaggi" è una cartella, non un gioco.
+            game: Some(clip.game.clone())
+                .filter(|g| !g.is_empty() && g != clipping_core::montage::MONTAGES_DIR),
             tags,
         });
         cx.notify();

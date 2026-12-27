@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clipping_core::montage;
 use clipping_core::playback::unique_name;
 use gpui::{
     AnyElement, App, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -61,15 +62,36 @@ impl Root {
             self.show_error("La timeline è vuota.".into(), cx);
             return;
         }
+        let of_montage = e
+            .is_montage()
+            .then(|| (e.file().to_path_buf(), p.title.clone().unwrap_or_default()));
         let src = e.clip_path().to_path_buf();
         let dir = src.parent().map(PathBuf::from).unwrap_or_default();
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "clip".into());
-        let out = unique_name(&dir, &stem, "modifica");
+        let out = match &of_montage {
+            Some((_, title)) => {
+                let dir = p.montage_dir(dir.parent().unwrap_or(&dir));
+                let stem = montage::file_stem(title);
+                let first = dir.join(format!("{stem}.mp4"));
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    self.show_error(format!("Non riesco a creare {}: {err}", dir.display()), cx);
+                    return;
+                }
+                if first.exists() {
+                    unique_name(&dir, &stem, "modifica")
+                } else {
+                    first
+                }
+            }
+            None => {
+                let stem = src
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "clip".into());
+                unique_name(&dir, &stem, "modifica")
+            }
+        };
         let cfg = clipping_core::config::Config::load(&crate::app::config_path());
-        if ExportJob::start(p, out, cfg.codec, cfg.bitrate_mbps, upload).is_some() {
+        if ExportJob::start(p, out, cfg.codec, cfg.bitrate_mbps, upload, of_montage).is_some() {
             self.export_hidden = false;
             watch(cx);
         }
@@ -84,6 +106,12 @@ impl Root {
     fn exported(&mut self, job: &ExportJob, res: Result<(), String>, cx: &mut Context<Self>) {
         match res {
             Ok(()) => {
+                // L'editor riscrive il progetto: deve saperlo anche lui.
+                if let Some(e) = self.editor.as_mut()
+                    && job.montage.as_ref().is_some_and(|(f, _)| f == e.file())
+                {
+                    e.doc.project.exported = Some(job.out.clone());
+                }
                 self.show_info(format!("Esportata: {}", file_name(&job.out)), cx);
                 if job.upload {
                     self.upload_when_indexed(job.out.clone(), cx);
@@ -274,7 +302,16 @@ fn watch(cx: &mut Context<Root>) {
                     return export::current().is_none();
                 };
                 if res.is_ok() {
-                    cx.global::<Ui>().library.send(Job::Add(job.out.clone()));
+                    let add = match &job.montage {
+                        Some((_, title)) => Job::AddTitled(job.out.clone(), title.clone()),
+                        None => Job::Add(job.out.clone()),
+                    };
+                    cx.global::<Ui>().library.send(add);
+                    if let Some((file, _)) = &job.montage
+                        && let Err(e) = montage::patch(file, |p| p.exported = Some(job.out.clone()))
+                    {
+                        crate::log_msg(&format!("montaggio: export non segnato: {e}"));
+                    }
                 }
                 match root {
                     Some(r) => r.update(cx, |r, cx| r.exported(&job, res, cx)),
