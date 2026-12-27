@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
-use clipping_core::config::{Codec, Config};
-use clipping_core::export::{ExportPrefs, MBPS, Plan, Quality, Video, height_label};
+use clipping_core::config::{Codec, Config, EncoderDevice};
+use clipping_core::export::{ExportPrefs, MBPS, Plan, Quality, Video, cost, height_label};
 use clipping_core::library::{Clip, display_title, fmt_duration, fmt_size};
 use clipping_core::project::{Project, Source};
 use gpui::{
@@ -76,7 +76,20 @@ pub struct ExportSetup {
     take_focus: bool,
     track: Rc<Cell<Bounds<Pixels>>>,
     drag: bool,
+    /// Il clic in corso è partito dentro il riquadro: lasciato fuori (slider,
+    /// testo selezionato) non chiude.
+    inside: bool,
+    /// Confermato prima di sapere quali codec vanno: parte appena si sa.
+    waiting: bool,
     typing: Option<(Entity<TextInput>, Subscription)>,
+}
+
+/// Codec con cui si registra: la CPU fa solo H.264.
+fn recording(cfg: &Config) -> Codec {
+    match cfg.encoder_device {
+        EncoderDevice::Cpu => Codec::H264,
+        EncoderDevice::Gpu => cfg.codec,
+    }
 }
 
 /// Video di partenza: misure del progetto e la clip con più Mbps.
@@ -106,8 +119,12 @@ fn source_video(p: &Project, clips: &[Clip], cfg: &Config, montage: bool) -> Vid
             _ => None,
         })
         .filter(|(kbps, _)| *kbps > 0)
-        .max_by_key(|(kbps, _)| *kbps)
-        .unwrap_or((cfg.bitrate_mbps * 1000, cfg.codec));
+        // A parità di Mbps HEVC vale più di H.264.
+        .max_by(|a, b| {
+            let worth = |(kbps, codec): &(u32, Codec)| f64::from(*kbps) / cost(*codec);
+            worth(a).total_cmp(&worth(b))
+        })
+        .unwrap_or((cfg.bitrate_mbps * 1000, recording(cfg)));
     Video {
         width: p.width,
         height: p.height,
@@ -130,7 +147,7 @@ struct Opt<T> {
 impl ExportSetup {
     fn plan(&self) -> Plan {
         self.prefs
-            .plan(&self.video, self.recording, codecs::missing())
+            .plan(&self.video, self.recording, &codecs::missing())
     }
 
     fn full(&self, plan: &Plan) -> bool {
@@ -240,6 +257,7 @@ impl ExportSetup {
 
     /// Freccia destra (`1`) o sinistra (`-1`) sulla riga scelta.
     fn step(&mut self, dir: isize) {
+        self.typing = None;
         let plan = self.plan();
         match self.row {
             Some(Row::Quality) => {
@@ -322,7 +340,7 @@ impl Root {
             upload,
             prefs: cfg.export,
             video,
-            recording: cfg.codec,
+            recording: recording(&cfg),
             name: format!("{title}, {}", fmt_duration(ms)),
             free: crate::disk::free_bytes(e.clip_path()),
             row: None,
@@ -330,13 +348,20 @@ impl Root {
             take_focus: true,
             track: Rc::default(),
             drag: false,
+            inside: false,
+            waiting: false,
             typing: None,
         });
-        if !codecs::known() {
+        if codecs::needs_probe() {
             let probe = cx.background_executor().spawn(async { codecs::probe() });
             cx.spawn(async move |this, cx| {
                 probe.await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                let _ = this.update(cx, |this, cx| {
+                    if this.export_setup.as_ref().is_some_and(|s| s.waiting) {
+                        this.confirm_export_setup(cx);
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -352,9 +377,14 @@ impl Root {
 
     /// Salva le scelte e parte.
     fn confirm_export_setup(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.export_setup.as_ref() else {
+        let Some(s) = self.export_setup.as_mut() else {
             return;
         };
+        // Mbps e peso dipendono dal codec che si può usare davvero.
+        s.waiting = !codecs::known();
+        if s.waiting {
+            return;
+        }
         let plan = s.plan();
         if s.full(&plan) {
             return;
@@ -682,13 +712,13 @@ impl Root {
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                         this.drag_export_mbps(ev.position.x, ev.dragging(), cx)
                     }))
+                    .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                        if let Some(s) = this.export_setup.as_mut() {
+                            s.inside = false;
+                        }
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        // Slider lasciato fuori dal riquadro: non chiude.
-                        let dragged = this
-                            .export_setup
-                            .as_mut()
-                            .is_some_and(|s| std::mem::take(&mut s.drag));
-                        if !dragged {
+                        if this.export_setup.as_ref().is_some_and(|s| !s.inside) {
                             this.close_export_setup(cx);
                         }
                     }))
@@ -696,6 +726,11 @@ impl Root {
                         super::widgets::dialog_box("export-setup", 540., 20.)
                             .key_context("ExportSetup")
                             .track_focus(&s.focus)
+                            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                                if let Some(s) = this.export_setup.as_mut() {
+                                    s.inside = true;
+                                }
+                            }))
                             .on_action(cx.listener(|this, _: &ExportGo, _, cx| {
                                 this.confirm_export_setup(cx)
                             }))
@@ -909,7 +944,15 @@ fn mbps_row(s: &ExportSetup, ring: bool, cx: &mut Context<Root>) -> AnyElement {
                                             .hover(|h| h.text_color(theme::bone()))
                                             .child(format!("clip {clip}"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.edit_setup(|s| s.prefs.mbps = clip, cx)
+                                                this.edit_setup(
+                                                    |s| {
+                                                        if s.typing.take().is_some() {
+                                                            s.take_focus = true;
+                                                        }
+                                                        s.prefs.mbps = clip;
+                                                    },
+                                                    cx,
+                                                )
                                             })),
                                     ),
                             )

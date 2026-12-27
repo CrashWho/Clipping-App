@@ -82,8 +82,11 @@ pub struct Plan {
     pub capped: bool,
 }
 
+/// Lato massimo di un export ingrandito.
+const MAX_UPSCALED: u32 = 4096;
+
 /// Peso relativo dei codec a parità di qualità.
-fn cost(c: Codec) -> f64 {
+pub fn cost(c: Codec) -> f64 {
     match c {
         Codec::Hevc => 1.0,
         Codec::H264 => 1.5,
@@ -111,10 +114,19 @@ pub fn height_label(h: u32) -> String {
 impl Video {
     /// Altezze da offrire, in ordine; 0 è l'originale, al posto della sua.
     pub fn heights(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = HEIGHTS.into_iter().filter(|h| *h != self.height).collect();
+        let mut v: Vec<u32> = HEIGHTS
+            .into_iter()
+            .filter(|h| *h != self.height && self.fits(*h))
+            .collect();
         let at = v.iter().filter(|h| **h < self.height).count();
         v.insert(at, 0);
         v
+    }
+
+    /// Ingrandendo non si superano i 4096 pixel di lato: oltre, H.264 non si
+    /// scrive. Capita con i monitor ultrawide.
+    fn fits(&self, height: u32) -> bool {
+        height <= self.height || self.size_at(height).0 <= MAX_UPSCALED
     }
 
     /// Fps da offrire, in ordine; 0 sono gli originali.
@@ -147,9 +159,9 @@ impl ExportPrefs {
         self
     }
 
-    /// Altezza scelta per `v`: 0 se è la sua.
+    /// Altezza scelta per `v`: 0 se è la sua o se non si può.
     pub fn height_for(&self, v: &Video) -> u32 {
-        if self.height == v.height {
+        if self.height == v.height || !v.fits(self.height) {
             0
         } else {
             self.height
@@ -325,6 +337,21 @@ mod tests {
 
     fn plan(p: ExportPrefs, v: &Video) -> Plan {
         p.plan(v, Codec::Hevc, &[])
+    }
+
+    #[test]
+    fn ultrawide_does_not_grow_past_encoder_limits() {
+        let v = Video {
+            width: 3440,
+            height: 1440,
+            ..V
+        };
+        assert_eq!(v.heights(), [480, 720, 1080, 0]);
+        let p = ExportPrefs {
+            height: 2160,
+            ..Default::default()
+        };
+        assert_eq!((plan(p, &v).width, plan(p, &v).height), (3440, 1440));
     }
 
     #[test]

@@ -1,34 +1,42 @@
-//! Codec che la scheda video sa scrivere: si prova ad aprire l'encoder, una
-//! volta per avvio, la prima volta che serve.
+//! Codec che la scheda video sa scrivere: si prova ad aprire l'encoder la
+//! prima volta che serve.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use clipping_core::config::{Codec, EncoderDevice};
 use clipping_core::media_math::encoder_codec;
 use clipping_media::VideoEncoder;
 
-static MISSING: OnceLock<Vec<Codec>> = OnceLock::new();
+static MISSING: Mutex<Option<Vec<Codec>>> = Mutex::new(None);
+
+fn state() -> std::sync::MutexGuard<'static, Option<Vec<Codec>>> {
+    MISSING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Codec non disponibili; vuoto finché [`probe`] non ha finito.
-pub fn missing() -> &'static [Codec] {
-    MISSING.get().map_or(&[], Vec::as_slice)
+pub fn missing() -> Vec<Codec> {
+    state().clone().unwrap_or_default()
 }
 
 pub fn known() -> bool {
-    MISSING.get().is_some()
+    state().is_some()
 }
 
-/// Prova HEVC e AV1 (H.264 c'è sempre, al peggio su CPU). Lento la prima
-/// volta: non dal thread della finestra.
+/// Da provare: mai fatto, o qualcosa non andava. Può essere un problema
+/// passeggero (encoder tutti occupati), quindi un "no" si ricontrolla.
+pub fn needs_probe() -> bool {
+    state().as_ref().is_none_or(|m| !m.is_empty())
+}
+
+/// Prova HEVC e AV1 (H.264 c'è sempre, al peggio su CPU). Lento: non dal
+/// thread della finestra.
 pub fn probe() {
-    MISSING.get_or_init(|| {
-        let missing: Vec<Codec> = [Codec::Hevc, Codec::Av1]
-            .into_iter()
-            .filter(|c| !works(*c))
-            .collect();
-        crate::log_msg(&format!("export: codec non disponibili: {missing:?}"));
-        missing
-    });
+    let missing: Vec<Codec> = [Codec::Hevc, Codec::Av1]
+        .into_iter()
+        .filter(|c| !works(*c))
+        .collect();
+    crate::log_msg(&format!("export: codec non disponibili: {missing:?}"));
+    *state() = Some(missing);
 }
 
 /// L'encoder ripiega da solo su un altro codec: conta quello che si apre.

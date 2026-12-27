@@ -267,7 +267,8 @@ fn run(
     let rate = to.fps.max(1);
     let fps = i64::from(rate);
     // Export ingrandito: i titoli si disegnano già grandi, non sgranati.
-    let text_k = (h as f32 / p.height.max(1) as f32).max(1.0);
+    // Oltre il doppio le righe lunghe andrebbero a capo prima.
+    let text_k = (h as f32 / p.height.max(1) as f32).clamp(1.0, 2.0);
     #[cfg(windows)]
     let device = create_device()?;
     #[cfg(windows)]

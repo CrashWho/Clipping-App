@@ -56,9 +56,27 @@ fn grade(rgb_in: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Colore del livello. Rimpicciolendo, un campione solo salterebbe dei pixel
+// (bordi e scritte che tremano): si fa la media di quelli coperti.
+fn layer_color(uv: vec2<f32>) -> vec4<f32> {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let size = vec2<f32>(textureDimensions(tex));
+    let ratio = max(length(dx * size), length(dy * size));
+    let n = i32(clamp(ceil(ratio - 0.05), 1.0, 6.0));
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < n; y++) {
+        for (var x = 0; x < n; x++) {
+            let o = (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(n) - 0.5;
+            sum += textureSampleLevel(tex, smp, uv + dx * o.x + dy * o.y, 0.0);
+        }
+    }
+    return sum / f32(n * n);
+}
+
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
-    var c = textureSample(tex, smp, i.uv);
+    var c = layer_color(i.uv);
     // La LUT si campiona sempre (uniformità del flusso), si usa solo se attiva.
     let graded = grade(c.rgb, i.uv);
     if (layer.grade1.w > 0.0) {
