@@ -616,3 +616,39 @@ fn av1_without_extradata_muxes_and_decodes() {
     }
     assert_eq!(frames, 2 * FPS);
 }
+
+/// Presi in coda e raccolti dopo, i frame sono gli stessi della lettura
+/// normale e nello stesso ordine.
+#[test]
+fn grabbed_frames_match_the_read_ones() {
+    use clipping_media::{AudioPick, Reader, Sample};
+    let path = two_track_clip("reader_grab.mp4");
+    let open = || Reader::open_with(&path, Some(160), true, AudioPick::None).unwrap();
+    let mut all = Vec::new();
+    let mut r = open();
+    while let Some(s) = r.read().unwrap() {
+        if let Sample::Video { pts_us, bgra } = s {
+            all.push((pts_us, bgra));
+        }
+    }
+    let every4: Vec<_> = all.iter().step_by(4).cloned().collect();
+    let mut r = open();
+    let mut got = Vec::new();
+    for (n, (pts, _)) in every4.iter().enumerate() {
+        assert!(r.grab(*pts).unwrap(), "niente a {pts}");
+        // Due in corso, poi si raccoglie il più vecchio.
+        if n > 0 {
+            got.push(r.collect().unwrap());
+        }
+    }
+    got.push(r.collect().unwrap());
+    assert!(got == every4, "frame diversi");
+    assert!(!r.grab(60_000_000).unwrap(), "oltre la fine non c'è niente");
+    assert!(r.collect().is_none());
+    // Un salto butta quelli in coda.
+    r.seek(0).unwrap();
+    r.grab(0).unwrap();
+    r.seek(1_000_000).unwrap();
+    assert!(r.collect().is_none());
+    assert!(r.grab(1_000_000).unwrap());
+}

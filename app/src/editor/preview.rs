@@ -299,31 +299,6 @@ impl FastStats {
     }
 }
 
-/// Finché c'è, i sonni di Windows durano quanto chiesto e non fino a 15,6 ms.
-/// FFmpeg ne fa uno da 2 ms ogni volta che la coda del decoder è piena.
-pub(super) struct FineTimer;
-
-impl FineTimer {
-    pub(super) fn new() -> FineTimer {
-        // SAFETY: nessun puntatore; ogni inizio ha la sua fine nel Drop.
-        #[cfg(windows)]
-        unsafe {
-            windows::Win32::Media::timeBeginPeriod(1);
-        }
-        FineTimer
-    }
-}
-
-impl Drop for FineTimer {
-    fn drop(&mut self) {
-        // SAFETY: vedi `new`.
-        #[cfg(windows)]
-        unsafe {
-            windows::Win32::Media::timeEndPeriod(1);
-        }
-    }
-}
-
 /// Frame decodificato: tempo nel file, misura, pixel.
 type Shot = (i64, u32, u32, Vec<u8>);
 
@@ -346,6 +321,44 @@ fn read_to(r: &mut Reader, frame_us: i64, want: i64) -> Option<Shot> {
     got
 }
 
+/// Il thread di `Ahead`: un fotogramma per ogni richiesta, in ordine. Quando
+/// c'è già la prossima si passa a decodificarla senza aspettare che la GPU
+/// abbia copiato il precedente: aspettare fermerebbe il decoder ogni volta, e
+/// su una RX 9060 XT con AV1 a 1080p costa da 330 a 230 frame al secondo.
+fn read_ahead(r: &mut Reader, asks: &Receiver<i64>, tx: &Sender<Done>) {
+    let mut taken: VecDeque<(i64, bool)> = VecDeque::new();
+    let mut from = Instant::now();
+    loop {
+        let ask = if taken.is_empty() {
+            let Ok(want) = asks.recv() else { return };
+            from = Instant::now();
+            Some(want)
+        } else if taken.len() < 2 && !r.ready() {
+            asks.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(want) = ask {
+            let got = matches!(r.grab(want), Ok(true));
+            taken.push_back((want, got));
+            continue;
+        }
+        let Some((want, got)) = taken.pop_front() else {
+            continue;
+        };
+        let shot = if got { r.collect() } else { None };
+        let done = Done {
+            want,
+            shot: shot.map(|(pts, bgra)| (pts, r.width, r.height, bgra)),
+            took: from.elapsed(),
+        };
+        from = Instant::now();
+        if tx.send(done).is_err() {
+            return;
+        }
+    }
+}
+
 /// Lettura in anticipo di un video accelerato: a 4x ogni fotogramma ne ha
 /// dietro quattro da decodificare, e farlo mentre si compone non sta nei
 /// tempi. Un thread tiene pronti i prossimi, pochi per non riempire la RAM.
@@ -357,8 +370,9 @@ struct Ahead {
     asked: i64,
     waiting: usize,
     ready: VecDeque<Done>,
-    /// I fotogrammi arrivano tardi: se ne chiede uno alla volta, perché
-    /// quelli in coda sarebbero già vecchi.
+    /// I fotogrammi arrivano tardi: se ne chiedono solo due alla volta (uno
+    /// in decodifica, uno in copia), perché quelli in coda sarebbero già
+    /// vecchi.
     late: bool,
     /// Fotogrammi in tempo di fila.
     good: u32,
@@ -372,23 +386,16 @@ struct Done {
 
 impl Ahead {
     /// Fotogrammi chiesti e non ancora mostrati.
-    const DEPTH: usize = 3;
+    const DEPTH: usize = 4;
 
     /// `reader` ha appena dato il frame a `at`.
-    fn start(mut reader: Reader, frame_us: i64, at: i64) -> std::io::Result<Ahead> {
+    fn start(mut reader: Reader, at: i64) -> std::io::Result<Ahead> {
         let (ask, asks) = mpsc::channel::<i64>();
         let (tx, done) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("clipping-ahead".into())
             .spawn(move || {
-                for want in asks {
-                    let t = Instant::now();
-                    let shot = read_to(&mut reader, frame_us, want);
-                    let took = t.elapsed();
-                    if tx.send(Done { want, shot, took }).is_err() {
-                        break;
-                    }
-                }
+                read_ahead(&mut reader, &asks, &tx);
                 reader
             })?;
         Ok(Ahead {
@@ -429,7 +436,7 @@ impl Ahead {
                 }
             }
         }
-        let depth = if self.late { 1 } else { Self::DEPTH };
+        let depth = if self.late { 2 } else { Self::DEPTH };
         while self.waiting < depth && self.waiting + self.ready.len() < Self::DEPTH {
             // Rimasto indietro: si riparte da dove serve adesso.
             self.asked = self.asked.max(want) + step;
@@ -707,7 +714,6 @@ fn worker(
     let mut redraw = true;
     let mut drawn_at = i64::MIN;
     let mut fast = FastStats::default();
-    let mut _timer = None;
     let mut luts = Luts::default();
     loop {
         // Comandi.
@@ -738,7 +744,6 @@ fn worker(
                 }
                 Ok(Cmd::Play(on)) => {
                     playing = on;
-                    _timer = on.then(FineTimer::new);
                     std::mem::take(&mut fast).log();
                 }
                 Ok(Cmd::Width(w)) => {
@@ -858,6 +863,14 @@ fn worker(
                     if !quick || away {
                         src.stop_ahead();
                     }
+                    // Il fotogramma da cui si parte c'è già.
+                    if quick
+                        && !away
+                        && src.ahead.is_none()
+                        && let Some(r) = src.reader.take()
+                    {
+                        src.ahead = Ahead::start(r, last).ok();
+                    }
                     if let Some(a) = &mut src.ahead {
                         let step = (project.frame_us() as f64 * f64::from(it.speed)) as i64;
                         if let Some(d) = a.take(want, step) {
@@ -907,7 +920,7 @@ fn worker(
                     }
                     if quick && let Some(r) = src.reader.take() {
                         // Se il thread non parte il video si riapre qui.
-                        src.ahead = Ahead::start(r, src.frame_us, want).ok();
+                        src.ahead = Ahead::start(r, want).ok();
                     }
                 }
                 Source::Audio { .. } => {}

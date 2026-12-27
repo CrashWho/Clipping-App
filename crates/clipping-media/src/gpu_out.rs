@@ -1,6 +1,7 @@
 //! Frame decodificati in D3D11 (NV12/P010) → BGRA scalato, su GPU con
 //! `ID3D11VideoProcessor`, poi letti in RAM da una texture staging.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -33,6 +34,9 @@ const CS_601_LIMITED: u32 = 1 << 4;
 /// Uscita RGB full range.
 const CS_RGB_FULL: u32 = 0;
 
+/// Copie in RAM che la GPU può avere in corso insieme.
+const SLOTS: usize = 3;
+
 /// Oltre questo numero di view in cache la cache si svuota.
 const MAX_VIEWS: usize = 64;
 
@@ -51,9 +55,15 @@ pub(crate) struct GpuOut {
     lock: Option<unsafe extern "C" fn(*mut c_void)>,
     unlock: Option<unsafe extern "C" fn(*mut c_void)>,
     lock_ctx: *mut c_void,
+    device: ID3D11Device,
+    staging_desc: D3D11_TEXTURE2D_DESC,
     out_size: (u32, u32),
     target: ID3D11Texture2D,
-    staging: ID3D11Texture2D,
+    /// La prima c'è sempre, le altre nascono se servono a `submit`.
+    staging: Vec<ID3D11Texture2D>,
+    /// Prossima texture per `submit`, e quelle in corso dalla più vecchia.
+    next: usize,
+    busy: VecDeque<usize>,
     proc: Option<Proc>,
     inputs: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
     /// Tiene vivo il device FFmpeg finché servono lock e contesto.
@@ -112,12 +122,9 @@ impl GpuOut {
                 )
                 .context("CreateTexture2D BGRA")?;
             let mut staging = None;
+            let staging_desc = desc(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
             device
-                .CreateTexture2D(
-                    &desc(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32),
-                    None,
-                    Some(&mut staging),
-                )
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 .context("CreateTexture2D staging")?;
             Ok(GpuOut {
                 vdev,
@@ -128,7 +135,11 @@ impl GpuOut {
                 lock_ctx: d3d.lock_ctx,
                 out_size: (w, h),
                 target: target.context("texture nulla")?,
-                staging: staging.context("staging nulla")?,
+                staging: vec![staging.context("staging nulla")?],
+                staging_desc,
+                device,
+                next: 0,
+                busy: VecDeque::new(),
                 proc: None,
                 inputs: Vec::new(),
                 _device_ref: device_ref,
@@ -138,6 +149,18 @@ impl GpuOut {
 
     /// Converte un frame `AV_PIX_FMT_D3D11` (data[0] = texture, data[1] = indice).
     pub(crate) fn convert(&mut self, frame: *const ff::AVFrame) -> Result<Vec<u8>> {
+        self.busy.clear();
+        self.next = 0;
+        self.submit(frame)?;
+        self.collect()
+    }
+
+    /// Come `convert` ma senza aspettare la GPU: il risultato, in ordine, lo
+    /// dà `collect`. Al massimo `SLOTS` in corso.
+    pub(crate) fn submit(&mut self, frame: *const ff::AVFrame) -> Result<()> {
+        if self.busy.len() >= SLOTS {
+            bail!("troppe copie in corso");
+        }
         // SAFETY: frame D3D11 valido; il contesto immediato è usato solo con
         // il lock del device FFmpeg preso.
         unsafe {
@@ -155,7 +178,7 @@ impl GpuOut {
             if let Some(l) = self.lock {
                 l(self.lock_ctx);
             }
-            let r = self.blit_and_read(&tex, index, f.width as u32, f.height as u32, matrix);
+            let r = self.blit(&tex, index, f.width as u32, f.height as u32, matrix);
             if let Some(u) = self.unlock {
                 u(self.lock_ctx);
             }
@@ -163,14 +186,35 @@ impl GpuOut {
         }
     }
 
-    unsafe fn blit_and_read(
+    /// Dimentica le copie in corso.
+    pub(crate) fn forget(&mut self) {
+        self.busy.clear();
+    }
+
+    /// Il più vecchio dei `submit`; aspetta che la GPU l'abbia finito.
+    pub(crate) fn collect(&mut self) -> Result<Vec<u8>> {
+        let slot = self.busy.pop_front().context("nessuna copia in corso")?;
+        // SAFETY: come in `submit`.
+        unsafe {
+            if let Some(l) = self.lock {
+                l(self.lock_ctx);
+            }
+            let r = self.read(slot);
+            if let Some(u) = self.unlock {
+                u(self.lock_ctx);
+            }
+            r
+        }
+    }
+
+    unsafe fn blit(
         &mut self,
         tex: &ID3D11Texture2D,
         index: u32,
         src_w: u32,
         src_h: u32,
         matrix: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         unsafe {
             if self.proc.as_ref().map(|p| p.key) != Some((src_w, src_h)) {
                 self.proc = Some(self.make_proc(src_w, src_h)?);
@@ -198,10 +242,29 @@ impl GpuOut {
             let [mut stream] = streams;
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
             res.context("VideoProcessorBlt")?;
-            self.ctx.CopyResource(&self.staging, &self.target);
+            let slot = self.next;
+            if slot == self.staging.len() {
+                let mut t = None;
+                self.device
+                    .CreateTexture2D(&self.staging_desc, None, Some(&mut t))
+                    .context("CreateTexture2D staging")?;
+                self.staging.push(t.context("staging nulla")?);
+            }
+            self.ctx.CopyResource(&self.staging[slot], &self.target);
+            // Parte subito, non quando qualcuno aspetta il risultato.
+            self.ctx.Flush();
+            self.busy.push_back(slot);
+            self.next = (slot + 1) % SLOTS;
+            Ok(())
+        }
+    }
+
+    unsafe fn read(&mut self, slot: usize) -> Result<Vec<u8>> {
+        unsafe {
+            let staging = &self.staging[slot];
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
                 .context("Map staging BGRA")?;
             let (w, h) = self.out_size;
             let row = (w * 4) as usize;
@@ -214,7 +277,7 @@ impl GpuOut {
                     row,
                 );
             }
-            self.ctx.Unmap(&self.staging, 0);
+            self.ctx.Unmap(staging, 0);
             // Il video processor scrive di norma alfa opaco: il giro su tutti
             // i pixel solo se un driver lascia l'alfa a zero.
             if out.get(3).is_some_and(|&a| a != 255) {
