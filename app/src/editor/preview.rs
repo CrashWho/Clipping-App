@@ -332,7 +332,10 @@ impl ASrc {
         let mut s = self
             .slow
             .take()
-            .filter(|s| s.speed == it.speed && (s.next - from as f64).abs() < 20_000.0)
+            .filter(|s| {
+                let far = 20_000.0 * f64::from(s.speed.min(1.0));
+                s.speed == it.speed && (s.next - from as f64).abs() < far
+            })
             .unwrap_or_else(|| Slow {
                 stretch: Stretch::new(it.speed),
                 speed: it.speed,

@@ -1,19 +1,24 @@
 //! Montaggi: progetti fatti con più clip in fila, che non appartengono a
-//! nessuna clip. Il file sta in `Progetti/Montaggi/<nome>.clipproj`; per
-//! trovare media ed export si usa il percorso della clip che il montaggio
-//! avrebbe, `<cartella>/Montaggi/<nome>.mp4` (vedi [`montage_clip`]), così
-//! valgono le stesse funzioni dei progetti di una clip.
+//! nessuna clip. Il file sta in `Progetti/Montaggi/<nome>.montaggio.clipproj`;
+//! per trovare media ed export si usa il percorso della clip che il montaggio
+//! avrebbe, `<cartella>/Montaggi/<nome>.montaggio.mp4` (vedi
+//! [`montage_clip`]), così valgono le stesse funzioni dei progetti di una
+//! clip. Il suffisso lo tiene separato dal progetto del video esportato, che
+//! sta in `<cartella>/Montaggi/<nome>.mp4` e si può eliminare da solo.
 
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate};
 
 use crate::project::{
-    Item, PROJECTS_DIR, Project, Source, Track, TrackKind, VERSION, fit_rect, project_path,
+    Item, PROJECTS_DIR, Project, Source, Track, TrackKind, VERSION, fit_rect, media_dir,
+    project_path,
 };
 
 /// Cartella dei montaggi, sia fra i progetti sia fra le clip.
 pub const MONTAGES_DIR: &str = "Montaggi";
+/// In coda al nome dei progetti montaggio.
+const SUFFIX: &str = ".montaggio";
 
 /// Una clip da mettere in fila.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,9 +36,18 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Nome di un montaggio nuovo: "Montaggio 27 dic", poi "Montaggio 27 dic 2".
-pub fn new_name(root: &Path, day: NaiveDate) -> String {
+/// Salta anche quello di `removed`, un progetto eliminato che si può ancora
+/// ripristinare, e quelli con un export o delle immagini rimaste.
+pub fn new_name(root: &Path, day: NaiveDate, removed: Option<&Path>) -> String {
     let base = format!("Montaggio {} {}", day.day(), MONTHS[day.month0() as usize]);
-    let taken = |n: &str| project_path(&montage_clip(root, n)).exists();
+    let taken = |n: &str| {
+        let clip = montage_clip(root, n);
+        let file = project_path(&clip);
+        removed == Some(&file)
+            || file.exists()
+            || media_dir(&clip).exists()
+            || root.join(MONTAGES_DIR).join(format!("{n}.mp4")).exists()
+    };
     (1..)
         .map(|n| match n {
             1 => base.clone(),
@@ -45,14 +59,14 @@ pub fn new_name(root: &Path, day: NaiveDate) -> String {
 
 /// Percorso della clip che il montaggio `name` avrebbe.
 pub fn montage_clip(root: &Path, name: &str) -> PathBuf {
-    root.join(MONTAGES_DIR).join(format!("{name}.mp4"))
+    root.join(MONTAGES_DIR).join(format!("{name}{SUFFIX}.mp4"))
 }
 
-/// Dal file `<root>/Progetti/Montaggi/<nome>.clipproj` alla sua clip.
+/// Dal file di un montaggio alla clip che avrebbe.
 pub fn clip_of_project(file: &Path) -> Option<PathBuf> {
     let root = file.parent()?.parent()?.parent()?;
     let stem = file.file_stem()?.to_string_lossy();
-    Some(montage_clip(root, &stem))
+    Some(montage_clip(root, stem.strip_suffix(SUFFIX)?))
 }
 
 /// I montaggi salvati sotto `root`.
@@ -63,7 +77,19 @@ pub fn list(root: &Path) -> Vec<PathBuf> {
     dir.flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "clipproj"))
+        .filter(|p| clip_of_project(p).is_some())
         .collect()
+}
+
+/// Cartella in cui salvare un montaggio di queste clip: quella della prima,
+/// anche se intanto è cambiata nelle impostazioni. Finché la clip è in
+/// libreria la pulizia automatica legge i progetti di lì.
+pub fn root_for(pieces: &[Piece], current: &Path) -> PathBuf {
+    pieces
+        .first()
+        .and_then(|p| p.path.parent()?.parent())
+        .unwrap_or(current)
+        .to_path_buf()
 }
 
 /// Cambia il montaggio in `file` senza farlo sembrare modificato: conta per
@@ -307,7 +333,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let day = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
         assert!(list(&root).is_empty());
-        let first = new_name(&root, day);
+        let first = new_name(&root, day, None);
         assert_eq!(first, "Montaggio 27 dic");
         let clip = montage_clip(&root, &first);
         let file = project_path(&clip);
@@ -315,10 +341,16 @@ mod tests {
             file,
             root.join("Progetti")
                 .join("Montaggi")
-                .join("Montaggio 27 dic.clipproj")
+                .join("Montaggio 27 dic.montaggio.clipproj")
         );
         Project::montage(&first, &[]).save(&file).unwrap();
-        assert_eq!(new_name(&root, day), "Montaggio 27 dic 2");
+        assert_eq!(new_name(&root, day, None), "Montaggio 27 dic 2");
+        // Il video esportato ha un progetto suo, che non è un montaggio.
+        let export = root.join("Montaggi").join("Montaggio 27 dic.mp4");
+        assert_ne!(project_path(&export), file);
+        Project::from_clip(&export, 1920, 1080, 60, S, 1)
+            .save(&project_path(&export))
+            .unwrap();
         assert_eq!(list(&root), std::slice::from_ref(&file));
         assert_eq!(clip_of_project(&file), Some(clip));
         let back = Project::open(&file).unwrap().unwrap();
@@ -331,7 +363,25 @@ mod tests {
         assert_eq!(modified(), before);
         let back = Project::open(&file).unwrap().unwrap();
         assert_eq!(back.title.as_deref(), Some("Clutch"));
+        // Eliminato: il nome resta occupato finché si può annullare, poi se
+        // sono rimasti l'export o le immagini.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(new_name(&root, day, None), "Montaggio 27 dic");
+        assert_eq!(new_name(&root, day, Some(&file)), "Montaggio 27 dic 2");
+        std::fs::create_dir_all(file.with_extension("media")).unwrap();
+        assert_eq!(new_name(&root, day, None), "Montaggio 27 dic 2");
+        std::fs::remove_dir(file.with_extension("media")).unwrap();
+        std::fs::create_dir_all(export.parent().unwrap()).unwrap();
+        std::fs::write(&export, b"x").unwrap();
+        assert_eq!(new_name(&root, day, None), "Montaggio 27 dic 2");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn saved_next_to_its_clips() {
+        let p = [piece("/vecchia/R6/a.mp4", (1920, 1080), 60, 1, 0)];
+        assert_eq!(root_for(&p, Path::new("/nuova")), Path::new("/vecchia"));
+        assert_eq!(root_for(&[], Path::new("/nuova")), Path::new("/nuova"));
     }
 
     #[test]

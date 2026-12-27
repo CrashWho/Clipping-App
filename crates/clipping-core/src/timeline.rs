@@ -40,6 +40,16 @@ pub fn speed_label(speed: f32) -> String {
     format!("{}x", s.replace('.', ","))
 }
 
+/// Sovrapposizioni nate solo dagli arrotondamenti.
+const ROUNDING_US: i64 = 20;
+
+fn in_the_way(it: &Item, track: &str) -> String {
+    format!(
+        "Non si può: «{}» sulla traccia {track} è in mezzo. Spostalo o accorcialo.",
+        name_of(it)
+    )
+}
+
 /// Nome di un elemento negli avvisi: il file o la prima riga del titolo.
 fn name_of(it: &Item) -> String {
     match &it.source {
@@ -101,24 +111,75 @@ impl Project {
             .collect()
     }
 
-    /// Sposta di `delta` tutto ciò che inizia da `from` in poi, su tutte le
-    /// tracce, tranne `keep`.
-    fn shift_from(&mut self, from: i64, delta: i64, keep: &[u64]) {
+    /// Elementi da spostare quando cambia ciò che sta prima di `from`: tutti
+    /// quelli che iniziano da lì in poi. L'audio segue il suo video: se era
+    /// iniziato prima si divide in `from` e si sposta la parte dopo; se il
+    /// video resta fermo, resta fermo anche lui.
+    fn movers(&mut self, from: i64) -> HashSet<u64> {
+        let f = self.frame_us();
         // Tempi arrotondati al microsecondo: un audio può iniziare un soffio
         // prima del suo video.
-        let from = from - self.frame_us() / 2;
-        for it in self.tracks.iter_mut().flat_map(|t| t.items.iter_mut()) {
-            if it.start_us >= from && !keep.contains(&it.id) {
-                it.start_us += delta;
+        let edge = from - f / 2;
+        let videos: Vec<(u64, i64, i64)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .flat_map(|t| &t.items)
+            .map(|v| (v.id, v.start_us, v.end_us()))
+            .collect();
+        let mut still = HashSet::new();
+        let mut own = HashSet::new();
+        for (id, start, end) in videos {
+            let audio = self.audio_of(id);
+            if start < edge {
+                if end > from + f {
+                    still.extend(audio);
+                }
+                continue;
+            }
+            for a in audio {
+                let early = self.item(a).is_some_and(|a| a.start_us < edge);
+                own.insert(match self.split(a, from) {
+                    Ok(right) if early => right,
+                    _ => a,
+                });
             }
         }
+        let mut out: HashSet<u64> = self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter(|i| i.start_us >= edge && !still.contains(&i.id))
+            .map(|i| i.id)
+            .collect();
+        out.extend(own);
+        out
+    }
+
+    /// Sposta di `delta` gli elementi `moved`. All'indietro nessuno può
+    /// scavalcare chi resta fermo prima di lui.
+    fn shift(&mut self, moved: &HashSet<u64>, delta: i64) -> Result<(), String> {
+        for t in &mut self.tracks {
+            let mut before: Option<&Item> = None;
+            for it in &mut t.items {
+                if !moved.contains(&it.id) {
+                    before = Some(it);
+                    continue;
+                }
+                it.start_us += delta;
+                if let Some(b) = before
+                    && it.start_us < b.end_us() - ROUNDING_US
+                {
+                    return Err(in_the_way(b, &t.name));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rimette in ordine le tracce e controlla che nessuno si sovrapponga.
     /// `moved` sono gli elementi del comando: nell'errore si nomina l'altro.
     fn settle(&mut self, moved: &HashSet<u64>) -> Result<(), String> {
-        /// Sovrapposizioni nate solo dagli arrotondamenti.
-        const ROUNDING_US: i64 = 20;
         for t in &mut self.tracks {
             t.items.sort_by_key(|i| i.start_us);
             if let Some(first) = t.items.first_mut()
@@ -137,26 +198,11 @@ impl Project {
                     continue;
                 }
                 let still = if moved.contains(&a.id) { b } else { a };
-                return Err(format!(
-                    "Non si può: «{}» sulla traccia {} è in mezzo. Spostalo o accorcialo.",
-                    name_of(still),
-                    t.name
-                ));
+                return Err(in_the_way(still, &t.name));
             }
         }
         self.prune_transitions();
         Ok(())
-    }
-
-    /// Elementi che iniziano da `from` in poi (quelli che `shift_from` sposta).
-    fn starting_from(&self, from: i64) -> HashSet<u64> {
-        let from = from - self.frame_us() / 2;
-        self.tracks
-            .iter()
-            .flat_map(|t| &t.items)
-            .filter(|i| i.start_us >= from)
-            .map(|i| i.id)
-            .collect()
     }
 
     /// Copia gli elementi scelti subito dopo l'ultimo di loro, sulle stesse
@@ -189,8 +235,8 @@ impl Project {
             return Err("Scegli un elemento da duplicare.".into());
         };
         let span = end - start;
-        let mut moved = self.starting_from(end);
-        self.shift_from(end, span, &[]);
+        let mut moved = self.movers(end);
+        self.shift(&moved, span)?;
         let mut out = Vec::new();
         for (t, mut it) in items {
             it.id = self.take_id();
@@ -223,9 +269,29 @@ impl Project {
     }
 
     /// Chiude il buco `from`..`to`: ciò che inizia da `to` in poi arretra.
+    /// L'audio di un video accorciato, rimasto a suonare nel buco, se ne va
+    /// col buco: il resto continua insieme al suo video.
     pub fn close_gap(&mut self, from: i64, to: i64) -> Result<(), String> {
-        let moved = self.starting_from(to);
-        self.shift_from(to, from - to, &[]);
+        let f = self.frame_us();
+        let beside: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .flat_map(|t| &t.items)
+            .filter(|v| v.end_us() <= from + f / 2 || v.start_us >= to - f / 2)
+            .map(|v| v.id)
+            .collect();
+        let own: HashSet<u64> = beside.into_iter().flat_map(|v| self.audio_of(v)).collect();
+        for a in own {
+            let inside = self.split(a, from).unwrap_or(a);
+            let _ = self.split(inside, to);
+            for t in &mut self.tracks {
+                t.items
+                    .retain(|i| i.id != inside || i.start_us < from - f || i.end_us() > to + f);
+            }
+        }
+        let moved = self.movers(to);
+        self.shift(&moved, from - to)?;
         self.settle(&moved)
     }
 
@@ -274,17 +340,22 @@ impl Project {
         it.source.src_dur().is_some()
     }
 
-    /// Chi cambia velocità insieme a `id`: prima l'elemento che comanda (il
-    /// video, se `id` è il suo audio), poi il resto.
-    fn speed_group(&mut self, id: u64) -> Vec<u64> {
-        let lead = self
-            .tracks
+    /// L'elemento che comanda la velocità di `id`: il video, se `id` è il suo
+    /// audio.
+    fn speed_lead(&self, id: u64) -> u64 {
+        self.tracks
             .iter()
             .filter(|t| t.kind == TrackKind::Video)
             .flat_map(|t| &t.items)
             .map(|v| v.id)
             .find(|v| *v != id && self.audio_of(*v).contains(&id))
-            .unwrap_or(id);
+            .unwrap_or(id)
+    }
+
+    /// Chi cambia velocità insieme a `id`: prima l'elemento che comanda, poi
+    /// il resto.
+    fn speed_group(&mut self, id: u64) -> Vec<u64> {
+        let lead = self.speed_lead(id);
         let mut out = vec![lead];
         out.extend(self.take_audio_of(lead));
         // L'audio scelto era più lungo del suo video: conta la parte rimasta
@@ -300,6 +371,10 @@ impl Project {
         if !self.item(id).is_some_and(Self::has_speed) {
             return Err("Solo i video e gli audio hanno una velocità.".into());
         }
+        let lead = self.speed_lead(id);
+        if self.item(lead).is_some_and(|l| l.speed == speed) {
+            return Ok(lead);
+        }
         let group = self.speed_group(id);
         let lead_id = group[0];
         let lead = self.item(lead_id).expect("elemento");
@@ -310,17 +385,26 @@ impl Project {
         if new_end - start < self.frame_us() {
             return Err("L'elemento è troppo corto per questa velocità.".into());
         }
-        let mut moved = self.starting_from(old_end);
-        self.shift_from(old_end, new_end - old_end, &group);
-        for id in group {
-            moved.insert(id);
-            let it = self.item_mut(id).expect("elemento");
-            let end = at(it.end_us());
+        let mut moved = self.movers(old_end);
+        moved.retain(|m| !group.contains(m));
+        for id in &group {
+            let it = self.item_mut(*id).expect("elemento");
+            // Un audio può sporgere dal video di meno di un frame: la
+            // sporgenza non deve crescere e finire addosso al vicino.
+            let end = at(it.end_us()).min(new_end + (it.end_us() - old_end).max(0));
             it.start_us = at(it.start_us);
+            if it.start_us < start {
+                it.in_us += ((start - it.start_us) as f64 * f64::from(speed)).round() as i64;
+                it.start_us = start;
+            }
             it.dur_us = (end - it.start_us).max(1);
             it.scale_keys(ratio);
             it.speed = speed;
+            it.fade_in_us = it.fade_in_us.min(it.dur_us / 2);
+            it.fade_out_us = it.fade_out_us.min(it.dur_us / 2);
         }
+        self.shift(&moved, new_end - old_end)?;
+        moved.extend(group);
         self.settle(&moved)?;
         Ok(lead_id)
     }
@@ -401,6 +485,120 @@ mod tests {
         };
         let id = p.add_item(t, Item::new(src, start, 0, dur)).unwrap();
         (t, id)
+    }
+
+    /// Montaggio di `n` clip da 10 s, con un audio ciascuna.
+    fn montage(n: usize) -> Project {
+        let pieces: Vec<_> = (0..n)
+            .map(|i| crate::montage::Piece {
+                path: format!("/c/R6/{i}.mp4").into(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                dur_us: 10 * S,
+                audio_tracks: 1,
+            })
+            .collect();
+        Project::montage("M", &pieces)
+    }
+
+    #[test]
+    fn close_gap_after_trimming_only_the_video() {
+        // Inizio della seconda di tre, poi fine della prima.
+        let mut p = montage(3);
+        let v = p.tracks[0].items[1].id;
+        p.trim_start(v, 13 * S);
+        assert_eq!(p.close_gaps(), Ok(1));
+        let want = [(0, 10 * S), (10 * S, 7 * S), (17 * S, 10 * S)];
+        assert_eq!((at(&p, 0), at(&p, 1)), (want.to_vec(), want.to_vec()));
+        for i in 0..3 {
+            assert_eq!(p.tracks[0].items[i].in_us, p.tracks[1].items[i].in_us);
+        }
+        let mut p = montage(2);
+        let v = p.tracks[0].items[0].id;
+        p.trim_end(v, 6 * S);
+        assert_eq!(p.close_gaps(), Ok(1));
+        let want = [(0, 6 * S), (6 * S, 10 * S)];
+        assert_eq!((at(&p, 0), at(&p, 1)), (want.to_vec(), want.to_vec()));
+    }
+
+    #[test]
+    fn close_gap_keeps_music_playing() {
+        let mut p = montage(2);
+        let (t, _) = music(&mut p, 0, 30 * S);
+        let v = p.tracks[0].items[1].id;
+        p.trim_start(v, 13 * S);
+        p.close_gaps().unwrap();
+        assert_eq!(at(&p, t), [(0, 30 * S)]);
+    }
+
+    #[test]
+    fn audio_started_before_its_video_is_not_left_behind() {
+        // L'audio della seconda parte 3 s prima del suo video; la prima
+        // raddoppia: si sposta solo la parte dopo il taglio.
+        let mut p = montage(2);
+        let (a, v) = (p.tracks[0].items[0].id, p.tracks[0].items[1].id);
+        p.trim_start(v, 13 * S);
+        p.duplicate(&[a]).unwrap();
+        let (v, own) = (p.item(v).unwrap(), &p.tracks[1].items[2]);
+        assert_eq!(v.start_us, 23 * S);
+        assert_eq!(own.src_time(v.start_us), v.src_time(v.start_us));
+    }
+
+    #[test]
+    fn nobody_jumps_over_a_still_item() {
+        let mut p = montage(1);
+        let t = p.add_track(TrackKind::Video);
+        for (text, start) in [("Primo", 8), ("Secondo", 11)] {
+            let style = TextStyle {
+                text: text.into(),
+                ..TextStyle::default()
+            };
+            let src = Source::Text {
+                style,
+                w: 10,
+                h: 10,
+            };
+            p.add_item(t, Item::new(src, start * S, 0, S)).unwrap();
+        }
+        let v = p.tracks[0].items[0].id;
+        let err = p.clone().set_speed(v, 2.0).unwrap_err();
+        assert!(err.contains("«Primo»"), "{err}");
+    }
+
+    #[test]
+    fn small_overhang_does_not_grow_with_the_speed() {
+        for (d0, d1) in [(0, 10_000), (-10_000, 0), (10_000, -10_000)] {
+            let mut p = montage(3);
+            let v = p.tracks[0].items[1].id;
+            let a = &mut p.tracks[1].items;
+            a[0].dur_us += d0.min(0);
+            a[1].start_us += d0;
+            a[1].in_us += d0;
+            a[1].dur_us += d1 - d0;
+            a[2].start_us += d1.max(0);
+            a[2].in_us += d1.max(0);
+            a[2].dur_us -= d1.max(0);
+            p.tracks[0].items[1].in_us = S;
+            p.tracks[1].items[1].in_us += S;
+            p.set_speed(v, 0.25).unwrap();
+            let (v, a) = (&p.tracks[0].items[1], &p.tracks[1].items[1]);
+            let mid = v.start_us + 5 * S;
+            assert!((a.src_time(mid) - v.src_time(mid)).abs() <= 10);
+        }
+    }
+
+    #[test]
+    fn same_speed_changes_nothing_and_fades_fit() {
+        let mut p = montage(1);
+        let v = p.tracks[0].items[0].id;
+        p.item_mut(v).unwrap().fade_in_us = 3 * S;
+        p.trim_end(v, 6 * S);
+        let before = p.clone();
+        assert_eq!(p.set_speed(v, 1.0), Ok(v));
+        assert_eq!(p, before);
+        p.set_speed(v, 4.0).unwrap();
+        assert_eq!(p.item(v).unwrap().fade_in_us, 750_000);
     }
 
     #[test]

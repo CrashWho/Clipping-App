@@ -993,6 +993,8 @@ impl Root {
         let Some(mut p) = e.doc.before().cloned() else {
             return;
         };
+        // Un export può essere finito mentre si trascina.
+        p.exported.clone_from(&e.doc.project.exported);
         if p.item(id).is_some_and(|it| it.speed == speed) {
             // Tornato al punto di partenza: nessun passo di annulla.
             e.speed_error = None;
@@ -1020,6 +1022,7 @@ impl Root {
     }
 
     fn ed_speed_section(&mut self, it: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let speed = it.speed;
         let Some(e) = self.editor.as_mut() else {
             return div().into_any_element();
         };
@@ -1072,7 +1075,9 @@ impl Root {
                         if let Some(e) = this.editor.as_mut() {
                             e.drag = None;
                         }
-                        this.ed_try(cx, |p| p.set_speed(id, 1.0));
+                        if speed != 1.0 {
+                            this.ed_try(cx, |p| p.set_speed(id, 1.0));
+                        }
                         return;
                     }
                     if let Some(e) = this.editor.as_mut() {

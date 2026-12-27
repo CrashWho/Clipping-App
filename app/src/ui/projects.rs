@@ -53,7 +53,7 @@ impl ProjRef {
     fn key(&self) -> String {
         match self {
             ProjRef::Clip(id) => id.to_string(),
-            ProjRef::Montage(f) => file_name(f),
+            ProjRef::Montage(f) => f.to_string_lossy().into_owned(),
         }
     }
 }
@@ -83,6 +83,11 @@ pub struct ProjectsState {
 }
 
 impl ProjectsState {
+    /// File del progetto che si può ancora ripristinare.
+    pub(super) fn removed_file(&self) -> Option<&Path> {
+        self.removed.as_ref().map(|r| r.file.as_path())
+    }
+
     fn filter(&self) -> ProjFilter {
         self.filter.unwrap_or(ProjFilter::All)
     }

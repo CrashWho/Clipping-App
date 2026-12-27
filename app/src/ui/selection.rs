@@ -231,7 +231,12 @@ impl Root {
             );
             return;
         }
-        let name = montage::new_name(&root, chrono::Local::now().date_naive());
+        let root = montage::root_for(&pieces, &root);
+        let name = montage::new_name(
+            &root,
+            chrono::Local::now().date_naive(),
+            self.projects.removed_file(),
+        );
         let file = project_path(&montage::montage_clip(&root, &name));
         if let Err(e) = Project::montage(&name, &pieces).save(&file) {
             self.show_error(format!("Montaggio non salvato: {e}"), cx);
