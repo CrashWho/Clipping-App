@@ -1,5 +1,6 @@
 //! Calcoli puri su bitrate, RAM, scelta encoder e mixaggio audio.
-use crate::config::{Codec, Config, EncoderDevice};
+use crate::config::{Codec, Config, EncoderDevice, RECORD_HEIGHTS};
+use crate::export::{MAX_UPSCALED, cost};
 
 const AUDIO_KBPS: u64 = 160;
 
@@ -9,15 +10,43 @@ pub fn video_kbps(cfg: &Config) -> u32 {
 }
 
 /// Dimensione delle clip per un monitor `src_w`×`src_h` e l'altezza scelta
-/// (`Config::record_height`). 0, o un'altezza uguale o sopra quella del
-/// monitor, = originale: mai ingrandire. La larghezza segue la proporzione
-/// del monitor ed è pari, come vogliono gli encoder.
+/// (`Config::record_height`); 0 = originale. Sopra il monitor si ingrandisce,
+/// ma mai oltre [`MAX_UPSCALED`]: lì resta l'originale. La larghezza segue la
+/// proporzione del monitor ed è pari, come vogliono gli encoder.
 pub fn record_size(src_w: u32, src_h: u32, height: u32) -> (u32, u32) {
-    if height == 0 || height >= src_h || src_h == 0 {
+    if height == 0 || height == src_h || src_h == 0 {
         return (src_w, src_h);
     }
     let w = (u64::from(src_w) * u64::from(height) + u64::from(src_h)) / (2 * u64::from(src_h)) * 2;
+    if height > src_h && w > u64::from(MAX_UPSCALED) {
+        return (src_w, src_h);
+    }
     (w as u32, height & !1)
+}
+
+/// Altezze da offrire per un monitor, in ordine crescente. 0 = originale, al
+/// posto dell'altezza del monitor; in fondo se il monitor non è noto.
+pub fn record_heights(monitor: Option<(u32, u32)>) -> Vec<u32> {
+    let mut v: Vec<u32> = RECORD_HEIGHTS
+        .into_iter()
+        .filter(|h| *h != 0 && monitor.is_none_or(|(w, mh)| record_size(w, mh, *h) != (w, mh)))
+        .collect();
+    v.sort_unstable();
+    let at = monitor.map_or(v.len(), |(_, mh)| v.iter().filter(|h| **h < mh).count());
+    v.insert(at, 0);
+    v
+}
+
+/// Mbps sotto cui una clip alta `height` perde nitidezza. `None` fino a
+/// 1080p, dove vale la scelta dell'utente.
+pub fn suggested_mbps(height: u32, codec: Codec) -> Option<u32> {
+    let hevc = match height {
+        2160 => 50.0,
+        1440 => 30.0,
+        _ => return None,
+    };
+    let mbps = hevc * cost(codec);
+    Some((mbps / 5.0).round() as u32 * 5)
 }
 
 /// Dove mettere un'immagine `src` dentro un video `out` senza deformarla:
@@ -373,10 +402,11 @@ mod tests {
     }
 
     #[test]
-    fn record_size_keeps_ratio_and_never_upscales() {
+    fn record_size_keeps_ratio() {
         assert_eq!(record_size(1920, 1080, 0), (1920, 1080));
         assert_eq!(record_size(1920, 1080, 1080), (1920, 1080));
-        assert_eq!(record_size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(record_size(1920, 1080, 1440), (2560, 1440));
+        assert_eq!(record_size(1920, 1080, 2160), (3840, 2160));
         assert_eq!(record_size(1920, 1080, 720), (1280, 720));
         assert_eq!(record_size(1920, 1080, 900), (1600, 900));
         assert_eq!(record_size(1920, 1080, 480), (854, 480));
@@ -385,7 +415,37 @@ mod tests {
         // Ultrawide: resta 21:9, larghezza pari.
         assert_eq!(record_size(3440, 1440, 1080), (2580, 1080));
         assert_eq!(record_size(2560, 1080, 720), (1706, 720));
+        // Ultrawide in 4K: oltre i 4096 pixel, resta com'è.
+        assert_eq!(record_size(3440, 1440, 2160), (3440, 1440));
         assert_eq!(record_size(0, 0, 720), (0, 0));
+    }
+
+    #[test]
+    fn record_heights_put_the_monitor_in_place() {
+        assert_eq!(
+            record_heights(Some((1920, 1080))),
+            [480, 720, 900, 0, 1440, 2160]
+        );
+        assert_eq!(
+            record_heights(Some((3840, 2160))),
+            [480, 720, 900, 1080, 1440, 0]
+        );
+        // Altezza fuori elenco; ultrawide senza 4K.
+        assert_eq!(
+            record_heights(Some((1920, 1200))),
+            [480, 720, 900, 1080, 0, 1440, 2160]
+        );
+        assert_eq!(record_heights(Some((3440, 1440))), [480, 720, 900, 1080, 0]);
+        assert_eq!(record_heights(None), [480, 720, 900, 1080, 1440, 2160, 0]);
+    }
+
+    #[test]
+    fn suggested_mbps_only_above_1080p() {
+        assert_eq!(suggested_mbps(1080, Codec::Hevc), None);
+        assert_eq!(suggested_mbps(1440, Codec::Hevc), Some(30));
+        assert_eq!(suggested_mbps(2160, Codec::Hevc), Some(50));
+        assert_eq!(suggested_mbps(2160, Codec::Av1), Some(40));
+        assert_eq!(suggested_mbps(2160, Codec::H264), Some(75));
     }
 
     #[test]

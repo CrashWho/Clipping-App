@@ -82,8 +82,8 @@ pub struct Plan {
     pub capped: bool,
 }
 
-/// Lato massimo di un export ingrandito.
-const MAX_UPSCALED: u32 = 4096;
+/// Lato massimo di un video ingrandito.
+pub const MAX_UPSCALED: u32 = 4096;
 
 /// Peso relativo dei codec a parità di qualità.
 pub fn cost(c: Codec) -> f64 {
