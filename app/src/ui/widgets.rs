@@ -417,7 +417,10 @@ pub fn dropdown(
 }
 
 /// Tasto secondario (Cambia…, Apri).
-pub fn button(id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(34.))
@@ -430,7 +433,7 @@ pub fn button(id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<g
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(|s| s.bg(theme::line_strong()))
-        .child(label)
+        .child(label.into())
 }
 
 /// Contenitore dei menu tasto destro (libreria e progetti).

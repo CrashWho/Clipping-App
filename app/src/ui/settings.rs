@@ -7,10 +7,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clipping_core::config::RECORD_HEIGHTS;
 use clipping_core::config::{AudioMode, Codec, Config, DeviceChoice, EncoderDevice};
+use clipping_core::export::height_label;
 use clipping_core::library::{Clip, fmt_duration, fmt_size};
-use clipping_core::media_math::{ram_estimate_bytes, record_size};
+use clipping_core::media_math::{ram_estimate_bytes, record_heights, record_size, suggested_mbps};
 use clipping_core::naming::sanitize_dir;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, Focusable, FontWeight, InteractiveElement,
@@ -119,8 +119,7 @@ pub struct Settings {
     inputs: Vec<(String, String)>,
     /// Schede video presenti (nomi DXGI), lette all'apertura.
     gpus: Vec<String>,
-    /// Risoluzione del monitor registrato, letta all'apertura: le altezze
-    /// uguali o sopra sono in grigio (niente ingrandimento).
+    /// Risoluzione del monitor registrato, letta all'apertura.
     monitor_size: Option<(u32, u32)>,
     /// Cartella delle clip all'ultimo salvataggio.
     saved_root: PathBuf,
@@ -609,54 +608,69 @@ impl Root {
                         "di RAM."
                     }),
             )
+            .children(self.bitrate_advice(cx))
             .into_any_element()
     }
 
-    /// Blocco della risoluzione: altezza in grande e una tacca per ogni
-    /// scelta, da Originale a 480p. Le altezze uguali o sopra il monitor
-    /// sono in grigio: non si ingrandisce mai.
+    /// Blocco della risoluzione: quella delle clip in grande, le scelte col
+    /// loro nome e sotto cosa vuol dire quella attiva.
     fn resolution_tile(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let cur = self.settings.cfg.record_height;
         let native = self.settings.monitor_size;
-        let usable = |h: u32| h == 0 || native.is_none_or(|(_, nh)| h < nh);
-        // Scelta che il monitor attuale non permette: vale come originale.
-        let cur = if usable(cur) { cur } else { 0 };
-        let out = native.map(|(w, h)| record_size(w, h, cur));
-        let big = match (cur, out) {
-            (0, Some((_, h))) => format!("{h}p"),
+        let heights = record_heights(native);
+        // Scelta che per questo monitor non c'è: vale come originale.
+        let cur = Some(self.settings.cfg.record_height)
+            .filter(|h| heights.contains(h))
+            .unwrap_or(0);
+        let name = |h: u32| match (h, native) {
+            (0, Some((_, mh))) => height_label(mh),
             (0, None) => "Originale".to_string(),
-            (h, _) => format!("{h}p"),
+            (h, _) => height_label(h),
         };
-        let size = out.map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
-        let mut ticks = div().flex().gap(px(4.));
-        for h in RECORD_HEIGHTS {
+        let hint = match native {
+            None if cur == 0 => "Come il monitor".to_string(),
+            None => String::new(),
+            Some((w, h)) => {
+                let (cw, ch) = record_size(w, h, cur);
+                match cur {
+                    0 => format!("{cw}×{ch}, come il monitor"),
+                    c if c > h => format!("{cw}×{ch}, ingrandita da {}", height_label(h)),
+                    _ => format!("{cw}×{ch}, rimpicciolita"),
+                }
+            }
+        };
+        let mut picks = div()
+            .flex()
+            .flex_wrap()
+            .p(px(3.))
+            .rounded(px(18.))
+            .bg(theme::raised());
+        for h in heights {
             let on = h == cur;
-            let ok = usable(h);
-            let bar = div().h(px(8.)).w_full().rounded_full().bg(if on {
-                theme::bone()
-            } else if ok {
-                theme::raised()
-            } else {
-                theme::line()
-            });
-            let tick = div()
-                .id(SharedString::from(format!("res-{h}")))
-                .flex_1()
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .child(bar)
-                .tooltip(super::shell::tip(res_tip(h, ok)));
-            ticks = ticks.child(if ok {
-                tick.cursor_pointer()
+            picks = picks.child(
+                div()
+                    .id(SharedString::from(format!("res-{h}")))
+                    .flex_grow()
+                    .h(px(28.))
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(theme::bone()).text_color(theme::graphite()))
+                    .when(!on, |d| {
+                        d.text_color(theme::muted())
+                            .hover(|s| s.text_color(theme::bone()))
+                    })
+                    .child(name(h))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.change(|c| c.record_height = h, cx)),
-                    )
-                    .into_any_element()
-            } else {
-                tick.into_any_element()
-            });
+                    ),
+            );
         }
+        let big = name(cur);
         div()
             .flex_1()
             .min_w(TILE_MIN_W)
@@ -666,11 +680,12 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().text_color(theme::muted()).child(if cur == 0 {
-                "Risoluzione · originale"
-            } else {
-                "Risoluzione"
-            }))
+            .child(
+                div()
+                    .truncate()
+                    .text_color(theme::muted())
+                    .child("Risoluzione delle clip"),
+            )
             .child(
                 div()
                     .h(px(58.))
@@ -681,23 +696,55 @@ impl Root {
                     .font_family(theme::DISPLAY)
                     .font_weight(FontWeight::SEMIBOLD)
                     // "Originale" (monitor non ancora noto) è una parola: più piccola.
-                    .text_size(px(if big.ends_with('p') { 54. } else { 42. }))
+                    .text_size(px(if big.len() > 6 { 42. } else { 54. }))
                     .line_height(px(58.))
                     .child(big),
             )
-            .child(ticks)
+            // I blocchi accanto qui hanno uno slider alto 22.
+            .child(div().my(px(-6.)).child(picks))
             .child(
                 div()
-                    .flex()
-                    .justify_between()
-                    .gap(px(12.))
+                    .truncate()
                     .text_size(px(12.))
-                    .text_color(theme::dim())
-                    .child("Originale")
-                    .child(div().truncate().font_family(theme::MONO).child(size))
-                    .child("480p"),
+                    .text_color(theme::muted())
+                    .child(hint),
             )
             .into_any_element()
+    }
+
+    /// In 2K e 4K con pochi Mbps le clip escono sgranate: lo dice e offre il
+    /// valore giusto.
+    fn bitrate_advice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cfg = &self.settings.cfg;
+        let h = match (cfg.record_height, self.settings.monitor_size) {
+            (0, _) => return None,
+            (h, Some((w, mh))) => record_size(w, mh, h).1,
+            (h, None) => h,
+        };
+        let want = suggested_mbps(h, cfg.codec).filter(|m| cfg.bitrate_mbps < *m)?;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .px(px(4.))
+                .text_size(px(15.))
+                .text_color(theme::muted())
+                .child(format!(
+                    "In {} con {} Mbps l'immagine può sgranare.",
+                    height_label(h),
+                    cfg.bitrate_mbps
+                ))
+                .child(
+                    super::widgets::button("res-mbps", format!("Passa a {want} Mbps")).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change(|c| c.bitrate_mbps = want, cx)
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Blocco di un valore: etichetta, numero grande (clic per scriverlo),
@@ -1934,20 +1981,6 @@ fn recorded_monitor_size(cfg: &Config) -> Option<(u32, u32)> {
         .or_else(|| monitors.iter().find(|m| m.primary))
         .or(monitors.first())?;
     Some((m.width, m.height))
-}
-
-/// Suggerimento sulla tacca della risoluzione `h` (0 = originale).
-fn res_tip(h: u32, usable: bool) -> &'static str {
-    match (h, usable) {
-        (0, _) => "Originale: come il monitor",
-        (_, false) => "Uguale o sopra il monitor: niente ingrandimento",
-        (2160, _) => "2160p",
-        (1440, _) => "1440p",
-        (1080, _) => "1080p",
-        (900, _) => "900p",
-        (720, _) => "720p",
-        _ => "480p",
-    }
 }
 
 /// Due riquadri affiancati, alti ognuno quanto serve.

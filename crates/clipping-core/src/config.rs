@@ -55,7 +55,7 @@ pub struct Config {
     /// Bitrate video in Mbps (5-80): più alto, più qualità e file più grandi.
     pub bitrate_mbps: u32,
     /// Altezza delle clip (una di [`RECORD_HEIGHTS`]); 0 = originale, cioè
-    /// quella del monitor. Mai sopra l'originale: niente ingrandimento.
+    /// quella del monitor. Sopra il monitor l'immagine viene ingrandita.
     pub record_height: u32,
     pub monitor: Option<String>,
     pub audio_mode: AudioMode,
