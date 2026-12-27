@@ -227,8 +227,17 @@ impl Root {
             (1, _) => format!("{msg}. Un altro progetto ne usa qualcuna: lì mancherà."),
             (n, _) => format!("{msg}. Altri {n} progetti ne usano qualcuna: lì mancherà."),
         };
-        if self.selected.is_some_and(|s| ids.contains(&s)) {
-            self.selected = None;
+        if let Some(i) = (self.clips.shown.filter(|s| ids.contains(s)))
+            .and_then(|s| self.clips.nav.iter().position(|x| *x == s))
+        {
+            // Si resta lì: tocca alla clip dopo, o a quella prima.
+            let (before, after) = self.clips.nav.split_at(i);
+            self.selected = after
+                .iter()
+                .chain(before.iter().rev())
+                .find(|x| !ids.contains(x))
+                .copied();
+            self.clips.follow = true;
         }
         self.multi.retain(|m| !ids.contains(m));
         // Il gettone è l'id dell'avviso che verrà creato.
@@ -258,11 +267,11 @@ impl Root {
         let mut stack = div()
             .absolute()
             .right(px(PAD))
-            // Sopra la barra della selezione, se c'è.
-            .bottom(px(if self.many() || self.expiring_shown(cx) > 0 {
-                92.
-            } else {
-                28.
+            // Sopra la striscia delle clip o la barra della griglia.
+            .bottom(px(match self.page {
+                super::shell::Page::Clips if self.clips.grid => 92.,
+                super::shell::Page::Clips => super::stage::STRIP_H + 12.,
+                _ => 28.,
             }))
             .w(px(440.))
             .flex()

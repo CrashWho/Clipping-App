@@ -1,5 +1,7 @@
 //! Calcoli della UI senza GPUI, testati anche su Linux.
 
+use std::ops::Range;
+
 use clipping_core::cleanup::Plan;
 use clipping_core::config::{Codec, DeviceChoice};
 use clipping_core::library::{Clip, fmt_duration, fmt_size};
@@ -126,23 +128,66 @@ pub fn fill_fraction(filled: f32, total: u32) -> f32 {
     (filled / total as f32).clamp(0.0, 1.0)
 }
 
-/// Spazio fra la clip grande e l'elenco nella Home.
-pub const HOME_GAP: f32 = 28.0;
-/// Larghezza minima dell'elenco accanto alla clip grande.
-const QUEUE_MIN: f32 = 300.0;
-/// Oltre, la miniatura (960 px) si vedrebbe sgranata.
-const STAGE_MAX: f32 = 1200.0;
+/// Misure della schermata Clip: video grande, colonna accanto e spazi.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stage {
+    pub video: (f32, f32),
+    pub side: f32,
+    pub gap: f32,
+}
 
-/// Larghezza della clip grande (16:9) nella Home per un contenuto di
-/// `width`×`height` px, dove `below` px servono alle righe sotto. `None` =
-/// finestra troppo stretta per l'elenco a lato: va sotto.
-pub fn stage_width(width: f32, height: f32, below: f32) -> Option<f32> {
-    let side = width - HOME_GAP - QUEUE_MIN;
-    if side < 400.0 {
-        return None;
+/// Altezza sotto il video: taglio, striscia di clip e margini.
+pub const STAGE_BELOW: f32 = 228.0;
+/// Oltre, il fotogramma (960 px da fermo) si vedrebbe sgranato.
+const STAGE_MAX: f32 = 1440.0;
+
+/// Video 16:9 più grande possibile in `width`×`height` px, lasciando posto
+/// alla colonna delle azioni e a quello che sta sotto.
+pub fn stage_size(width: f32, height: f32) -> Stage {
+    let (side, gap) = if width < 1040.0 {
+        (250.0, 22.0)
+    } else {
+        (300.0, 28.0)
+    };
+    let by_height = (height - STAGE_BELOW) * 16.0 / 9.0;
+    let w = (width - gap - side)
+        .min(by_height)
+        .clamp(320.0, STAGE_MAX)
+        .floor();
+    Stage {
+        video: (w, (w * 9.0 / 16.0).round()),
+        side: (width - gap - w).min(420.0),
+        gap,
     }
-    let by_height = (height - below) * 16.0 / 9.0;
-    Some(side.min(by_height).clamp(400.0, STAGE_MAX).floor())
+}
+
+/// Tempo del player: "0:20", "1:02:03".
+pub fn clock(us: i64) -> String {
+    fmt_duration((us.max(0) / 1000) as u64)
+}
+
+/// Elementi di fila con la stessa chiave (le clip di un giorno).
+pub fn groups<K: PartialEq>(keys: &[K]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for i in 0..keys.len() {
+        match out.last_mut() {
+            Some(g) if keys[g.start] == keys[i] => g.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+/// Righe della griglia: ogni gruppo comincia a capo.
+pub fn grid_rows(groups: &[Range<usize>], cols: usize) -> Vec<Range<usize>> {
+    let cols = cols.max(1);
+    groups
+        .iter()
+        .flat_map(|g| {
+            let end = g.end;
+            g.clone().step_by(cols).map(move |s| s..(s + cols).min(end))
+        })
+        .collect()
 }
 
 /// Notifica "in scadenza": titolo e testo.
@@ -159,7 +204,7 @@ pub fn expiring_text(n: usize) -> (String, String) {
 
 /// Colonne della griglia per una larghezza di contenuto in pixel.
 pub fn columns(width_px: f32) -> usize {
-    ((width_px / 300.0).floor() as usize).max(1)
+    (((width_px + 16.0) / 236.0).floor() as usize).max(1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +243,7 @@ impl MenuItem {
 
     pub fn shortcut(self) -> Option<&'static str> {
         match self {
-            MenuItem::Edit => Some("Invio"),
+            MenuItem::Edit => Some("E"),
             MenuItem::Upload => Some("U"),
             MenuItem::Favorite | MenuItem::Unfavorite => Some("P"),
             MenuItem::Rename => Some("F2"),
@@ -522,24 +567,21 @@ pub fn toggle_id(set: &mut Vec<i64>, id: i64) {
     }
 }
 
-/// Clip dopo una freccia: `dx` ±1 sulla riga, `dy` ±1 di una riga intera.
-/// Senza selezione parte dalla prima; ai bordi resta dov'è.
-pub fn grid_step(
-    order: &[i64],
-    cols: usize,
-    current: Option<i64>,
-    dx: i32,
-    dy: i32,
-) -> Option<i64> {
-    let cols = cols.max(1) as i64;
-    let Some(cur) = current.and_then(|c| order.iter().position(|x| *x == c)) else {
-        return order.first().copied();
+/// Posizione dopo una freccia: `dx` ±1 nell'elenco, `dy` ±1 riga nella stessa
+/// colonna (o l'ultima, se la riga è più corta). Ai bordi resta dov'è.
+pub fn step_in_rows(rows: &[Range<usize>], cur: usize, dx: i32, dy: i32) -> usize {
+    let len = rows.last().map_or(0, |r| r.end);
+    let Some(row) = rows.iter().position(|r| r.contains(&cur)) else {
+        return 0;
     };
-    let next = cur as i64 + i64::from(dx) + i64::from(dy) * cols;
-    if next < 0 || next >= order.len() as i64 {
-        return Some(order[cur]);
+    if dy != 0 {
+        let to = row as i64 + i64::from(dy);
+        return match usize::try_from(to).ok().and_then(|t| rows.get(t)) {
+            Some(r) => (r.start + cur - rows[row].start).min(r.end - 1),
+            None => cur,
+        };
     }
-    Some(order[next as usize])
+    (cur as i64 + i64::from(dx)).clamp(0, len as i64 - 1) as usize
 }
 
 #[cfg(test)]
@@ -645,9 +687,10 @@ mod tests {
 
     #[test]
     fn grid_columns() {
-        assert_eq!(columns(299.0), 1);
-        assert_eq!(columns(900.0), 3);
-        assert_eq!(columns(1300.0), 4);
+        assert_eq!(columns(219.0), 1);
+        // Finestra minima (960) e di partenza (1280), margini tolti.
+        assert_eq!(columns(896.0), 3);
+        assert_eq!(columns(1216.0), 5);
     }
 
     #[test]
@@ -865,26 +908,42 @@ mod tests {
     }
 
     #[test]
-    fn arrows_on_grid() {
-        let o = [1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(grid_step(&o, 3, None, 1, 0), Some(1));
-        assert_eq!(grid_step(&o, 3, Some(2), 1, 0), Some(3));
-        assert_eq!(grid_step(&o, 3, Some(2), 0, 1), Some(5));
-        assert_eq!(grid_step(&o, 3, Some(5), 0, 1), Some(5));
-        assert_eq!(grid_step(&o, 3, Some(1), -1, 0), Some(1));
-        assert_eq!(grid_step(&o, 3, Some(4), 0, -1), Some(1));
+    fn days_start_a_new_row() {
+        let days = [27, 27, 27, 27, 16, 16, 2];
+        let g = groups(&days);
+        assert_eq!(g, [0..4, 4..6, 6..7]);
+        assert_eq!(grid_rows(&g, 3), [0..3, 3..4, 4..6, 6..7]);
+        assert!(groups::<u32>(&[]).is_empty());
     }
 
     #[test]
-    fn stage_keeps_room_for_the_list() {
-        // Finestra 1280×800: comanda la larghezza.
-        assert_eq!(stage_width(1200.0, 690.0, 160.0), Some(872.0));
-        // Finestra bassa: comanda l'altezza, l'elenco si allarga.
-        assert_eq!(stage_width(1200.0, 520.0, 160.0), Some(640.0));
-        // Finestra enorme: la miniatura non si ingrandisce oltre il limite.
-        assert_eq!(stage_width(2480.0, 1300.0, 160.0), Some(1200.0));
-        // Colonna stretta: l'elenco va sotto.
-        assert_eq!(stage_width(700.0, 690.0, 160.0), None);
+    fn arrows_on_grid() {
+        let rows = [0..3, 3..4, 4..6, 6..7];
+        assert_eq!(step_in_rows(&rows, 0, 1, 0), 1);
+        // Le frecce laterali passano da una riga all'altra.
+        assert_eq!(step_in_rows(&rows, 3, 1, 0), 4);
+        assert_eq!(step_in_rows(&rows, 0, -1, 0), 0);
+        assert_eq!(step_in_rows(&rows, 6, 1, 0), 6);
+        // Riga più corta: l'ultima clip.
+        assert_eq!(step_in_rows(&rows, 2, 0, 1), 3);
+        assert_eq!(step_in_rows(&rows, 5, 0, -1), 3);
+        assert_eq!(step_in_rows(&rows, 1, 0, -1), 1);
+        assert_eq!(step_in_rows(&rows, 6, 0, 1), 6);
+        assert_eq!(step_in_rows(&[], 0, 0, 1), 0);
+    }
+
+    #[test]
+    fn stage_fits_the_window() {
+        // 1280×800, tolta la barra in alto e i margini.
+        let s = stage_size(1216.0, 728.0);
+        assert_eq!(s.video, (888.0, 500.0));
+        assert_eq!(s.side, 300.0);
+        // Finestra minima: comanda l'altezza, il video resta intero.
+        let s = stage_size(896.0, 528.0);
+        assert_eq!(s.video, (533.0, 300.0));
+        assert!(s.side >= 250.0);
+        // Finestra enorme: il video non si ingrandisce oltre il limite.
+        assert_eq!(stage_size(3000.0, 2000.0).video.0, 1440.0);
     }
 
     #[test]

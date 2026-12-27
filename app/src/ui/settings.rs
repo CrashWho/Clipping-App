@@ -1,4 +1,4 @@
-//! Pagina Impostazioni: sottomenu a sinistra e modulo della sezione scelta.
+//! Pagina Impostazioni: le sezioni in alto, sotto i riquadri di quella scelta.
 //! Ogni modifica salva `config.toml` dopo 500 ms e avvisa la tray.
 
 use std::cell::Cell;
@@ -20,9 +20,9 @@ use gpui::{
 };
 
 use super::input::{InputEvent, TextInput};
-use super::shell::{Root, kbd};
+use super::shell::{PAD, Root};
 use super::widgets::{
-    button, dropdown, fraction_at, row, segmented, segmented_with, slider, toggle,
+    button, dropdown, fraction_at, option, panel, segmented, segmented_with, slider, toggle,
 };
 use super::{Ui, theme};
 use crate::app::config_path;
@@ -37,36 +37,27 @@ const TILE_MIN_W: gpui::Pixels = gpui::px(240.);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Recording,
-    Audio,
-    Hotkey,
     Saving,
-    Space,
-    Fireshare,
     Games,
+    Fireshare,
     App,
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 5] = [
         Section::Recording,
-        Section::Audio,
-        Section::Hotkey,
         Section::Saving,
-        Section::Space,
-        Section::Fireshare,
         Section::Games,
+        Section::Fireshare,
         Section::App,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Section::Recording => "Registrazione",
-            Section::Audio => "Audio",
-            Section::Hotkey => "Tasto e notifiche",
             Section::Saving => "Salvataggio",
-            Section::Space => "Spazio",
-            Section::Fireshare => "Fireshare",
             Section::Games => "Giochi",
+            Section::Fireshare => "Fireshare",
             Section::App => "App",
         }
     }
@@ -141,6 +132,7 @@ pub struct Settings {
     pending: bool,
     /// Gruppo "Avanzate" di Registrazione aperto.
     advanced_open: bool,
+    scroll: gpui::ScrollHandle,
     bridge: Arc<Bridge>,
     pub(super) fs: super::fireshare_form::FireshareForm,
     /// Attesa del nuovo tasto per salvare: il campo ha il focus.
@@ -205,6 +197,7 @@ impl Settings {
             save_task: None,
             pending: false,
             advanced_open: false,
+            scroll: gpui::ScrollHandle::new(),
             bridge,
             fs: super::fireshare_form::FireshareForm::load(),
             capture: None,
@@ -315,57 +308,33 @@ impl Root {
         self.settings.drag = None;
     }
 
-    /// Valore sopra lo slider: con un clic diventa un campo da tastiera.
-    fn value_field(
-        &mut self,
-        k: Knob,
-        shown: String,
-        range: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let value: AnyElement = match &self.settings.editing {
-            Some((ek, input, _)) if *ek == k => div()
-                .w(px(130.))
-                .h(px(26.))
+    /// Volume scritto accanto allo slider: un clic per scriverlo a mano.
+    fn volume_value(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.settings.editing {
+            Some((Knob::Volume, input, _)) => div()
+                .w(px(56.))
+                .h(px(28.))
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .bg(theme::graphite())
                 .border_1()
                 .border_color(theme::bone())
-                .font_family(theme::MONO)
                 .child(input.clone())
                 .into_any_element(),
             _ => div()
-                .id(SharedString::from(format!("value-{k:?}")))
-                .px(px(6.))
-                .ml(px(-6.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui::transparent_black())
+                .id("value-volume")
                 .cursor_text()
-                .hover(|st| st.border_color(theme::line()))
-                .font_family(theme::MONO)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(15.))
-                .child(shown)
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{} %", Knob::Volume.get(&self.settings.cfg)))
                 .tooltip(super::shell::tip("Clic per scrivere il valore"))
-                .on_click(cx.listener(move |this, _, window, cx| this.start_typing(k, window, cx)))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.start_typing(Knob::Volume, window, cx)),
+                )
                 .into_any_element(),
-        };
-        div()
-            .flex()
-            .justify_between()
-            .items_end()
-            .child(value)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::dim())
-                    .child(range.to_string()),
-            )
-            .into_any_element()
+        }
     }
 
     pub(super) fn start_typing(&mut self, k: Knob, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,36 +417,42 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_settings(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let current = self.settings.section;
-        let mut nav = div()
-            .w(px(240.))
-            .flex_none()
+        let mut head = div()
             .flex()
-            .flex_col()
-            .gap(px(2.))
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(44.))
+            .px(px(PAD))
             .child(
                 div()
-                    .px(px(14.))
-                    .pb(px(18.))
+                    .mr(px(20.))
                     .font_family(theme::DISPLAY)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(26.))
+                    .text_size(px(24.))
                     .line_height(px(32.))
                     .child("Impostazioni"),
             );
         for s in Section::ALL {
             let on = s == current;
-            nav = nav.child(
+            head = head.child(
                 div()
                     .id(s.label())
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(12.))
+                    .h(px(36.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .when(on, |d| d.bg(theme::surf()).text_color(theme::bone()))
+                    .when(on, |d| d.bg(theme::bone()).text_color(theme::graphite()))
                     .when(!on, |d| {
                         d.text_color(theme::muted())
                             .hover(|st| st.text_color(theme::bone()))
@@ -485,131 +460,125 @@ impl Root {
                     .child(s.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings.section = s;
+                        this.settings.scroll.set_offset(Default::default());
                         this.settings.space.reload();
                         cx.notify();
                     })),
             );
         }
-        let tiles = match current {
-            Section::Recording => Some(self.recording_tiles(cx)),
-            Section::Games => Some(self.games_toolbar(cx)),
-            Section::Space => Some(self.space_usage(cx)),
-            _ => None,
-        };
-        let (title, lead, rows) = match current {
-            Section::Recording => (
-                "Registrazione",
-                Some(
-                    "Clipping registra solo i giochi a schermo intero o senza bordi, \
-                     e cattura solo la loro finestra.",
+        let body: Vec<AnyElement> = match current {
+            Section::Recording => {
+                let wide = f32::from(window.viewport_size().width) >= 1180.0;
+                vec![
+                    self.recording_tiles(wide, cx),
+                    two(
+                        panel(Some("Video"), self.recording_rows(cx)),
+                        panel(Some("Audio"), self.audio_rows(cx)),
+                    ),
+                ]
+            }
+            Section::Saving => {
+                let mut place = self.folder_rows(cx);
+                place.extend(self.space_rows(cx));
+                vec![
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(16.))
+                        .child(self.hotkey_tile(cx))
+                        .child(self.space_usage(cx))
+                        .into_any_element(),
+                    two(
+                        panel(Some("Quando salvi"), self.saved_rows(cx)),
+                        panel(Some("Dove finiscono"), place),
+                    ),
+                ]
+            }
+            Section::Games => vec![
+                lead(
+                    "Clipping riconosce da solo migliaia di giochi e registra solo la loro \
+                     finestra, a schermo intero o senza bordi. Qui scegli il nome della \
+                     cartella delle clip e cosa registrare.",
                 ),
-                self.recording_rows(cx),
-            ),
-            Section::Audio => ("Audio", None, self.audio_rows(cx)),
-            Section::Hotkey => ("Tasto e notifiche", None, self.hotkey_rows(cx)),
-            Section::Saving => ("Salvataggio", None, self.saving_rows(cx)),
-            Section::Space => (
-                "Spazio",
-                Some("Quanto occupano le clip e cosa fare quando sono troppe."),
-                self.space_rows(cx),
-            ),
-            Section::Fireshare => (
-                "Fireshare",
-                Some(
+                self.games_toolbar(cx),
+                panel(None, self.games_rows(cx)).into_any_element(),
+            ],
+            Section::Fireshare => vec![
+                lead(
                     "Carica le clip sul tuo Fireshare con un clic (o col tasto U): \
                      il link finisce negli appunti.",
                 ),
-                self.fireshare_rows(cx),
-            ),
-            Section::Games => (
-                "Giochi",
-                Some(
-                    "Clipping riconosce da solo migliaia di giochi. Qui scegli il nome \
-                     della cartella delle clip e cosa registrare.",
-                ),
-                self.games_rows(cx),
-            ),
-            Section::App => ("App", None, self.app_rows(cx)),
+                panel(None, self.fireshare_rows(cx)).into_any_element(),
+            ],
+            Section::App => vec![two(
+                panel(Some("Avvio e aspetto"), self.app_rows(cx)),
+                panel(Some("Aggiornamenti"), self.update_rows(cx)),
+            )],
         };
         div()
-            .id("settings")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(head)
             .child(
                 div()
+                    .id("settings")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings.scroll)
+                    .px(px(PAD))
+                    .pt(px(14.))
+                    .pb(px(32.))
                     .flex()
-                    .gap(px(36.))
-                    .px(px(40.))
-                    .pt(px(28.))
-                    .pb(px(40.))
-                    .child(nav)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(1000.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font_family(theme::DISPLAY)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(40.))
-                                    .line_height(px(44.))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(8.))
-                                    .mb(px(20.))
-                                    .text_size(px(14.))
-                                    .text_color(theme::muted())
-                                    .when_some(lead, |d, t| d.child(t)),
-                            )
-                            .children(tiles)
-                            .child(
-                                // Le righe hanno una linea sopra: quella della
-                                // prima finisce sotto il bordo e non si vede.
-                                div()
-                                    .rounded(px(22.))
-                                    .bg(theme::surf())
-                                    .px(px(24.))
-                                    .overflow_hidden()
-                                    .child(div().mt(px(-1.)).flex().flex_col().children(rows)),
-                            ),
-                    ),
+                    .flex_col()
+                    .gap(px(16.))
+                    .children(body),
             )
             .into_any_element()
     }
 
     /// Durata del buffer e bitrate: due blocchi col valore in grande, poi
     /// la stima di RAM e peso.
-    fn recording_tiles(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn recording_tiles(&mut self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let cfg = self.settings.cfg.clone();
         let est = fmt_size(ram_estimate_bytes(&cfg, audio_tracks(&cfg).len() as u32));
         let buffer = self.tile(
             Knob::Buffer,
-            "Durata del buffer",
+            if wide {
+                "Durata del buffer: quanto indietro arriva una clip"
+            } else {
+                "Durata del buffer"
+            },
             fmt_duration(u64::from(cfg.buffer_secs) * 1000),
             None,
-            ("30 s", "Quanto indietro arriva una clip", "10 min"),
+            ("30 s", "10 min"),
             cx,
         );
         let bitrate = self.tile(
             Knob::Bitrate,
-            "Bitrate video",
+            if wide {
+                "Bitrate massimo: nelle scene semplici ne usa meno"
+            } else {
+                "Bitrate massimo"
+            },
             cfg.bitrate_mbps.to_string(),
             Some("Mbps"),
-            ("5", "Massimo: nelle scene semplici ne usa meno", "80"),
+            ("5", "80"),
             cx,
         );
         let resolution = self.resolution_tile(cx);
+        let num = |v: String| {
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::bone())
+                .child(v)
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .mb(px(16.))
             // Finestra stretta (es. colonna di niri): i blocchi vanno a capo
             // invece di schiacciarsi.
             .child(
@@ -625,15 +594,20 @@ impl Root {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(32.))
-                    .px(px(24.))
+                    .gap_x(px(5.))
+                    .px(px(4.))
+                    .text_size(px(15.))
+                    .line_height(px(21.))
                     .text_color(theme::muted())
+                    .child("Con queste scelte una clip pesa circa")
+                    .child(num(est.clone()))
+                    .child("e il buffer usa")
+                    .child(num(est))
                     .child(if cfg.buffer_on_disk {
-                        estimate("Buffer su disco", est.clone())
+                        "di disco."
                     } else {
-                        estimate("RAM del buffer", est.clone())
-                    })
-                    .child(estimate("Una clip pesa circa", est)),
+                        "di RAM."
+                    }),
             )
             .into_any_element()
     }
@@ -686,8 +660,8 @@ impl Root {
         div()
             .flex_1()
             .min_w(TILE_MIN_W)
-            .p(px(24.))
-            .rounded(px(22.))
+            .p(px(22.))
+            .rounded(px(20.))
             .bg(theme::surf())
             .flex()
             .flex_col()
@@ -699,7 +673,7 @@ impl Root {
             }))
             .child(
                 div()
-                    .h(px(64.))
+                    .h(px(58.))
                     .flex()
                     .items_end()
                     .whitespace_nowrap()
@@ -707,8 +681,8 @@ impl Root {
                     .font_family(theme::DISPLAY)
                     .font_weight(FontWeight::SEMIBOLD)
                     // "Originale" (monitor non ancora noto) è una parola: più piccola.
-                    .text_size(px(if big.ends_with('p') { 64. } else { 40. }))
-                    .line_height(px(64.))
+                    .text_size(px(if big.ends_with('p') { 54. } else { 42. }))
+                    .line_height(px(58.))
                     .child(big),
             )
             .child(ticks)
@@ -734,12 +708,12 @@ impl Root {
         label: &'static str,
         big: String,
         unit: Option<&'static str>,
-        (lo, note, hi): (&'static str, &'static str, &'static str),
+        (lo, hi): (&'static str, &'static str),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let value: AnyElement = match &self.settings.editing {
             Some((ek, input, _)) if *ek == k => div()
-                .h(px(64.))
+                .h(px(58.))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -755,14 +729,14 @@ impl Root {
                 .flex()
                 .items_baseline()
                 .gap(px(8.))
-                .h(px(64.))
+                .h(px(58.))
                 .cursor_text()
                 .child(
                     div()
                         .font_family(theme::DISPLAY)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(64.))
-                        .line_height(px(64.))
+                        .text_size(px(54.))
+                        .line_height(px(58.))
                         .whitespace_nowrap()
                         .child(big),
                 )
@@ -770,8 +744,8 @@ impl Root {
                     // Rialzata: `items_baseline` allinea i bordi, non le lettere.
                     d.child(
                         div()
-                            .pb(px(9.))
-                            .text_size(px(24.))
+                            .pb(px(7.))
+                            .text_size(px(20.))
                             .text_color(theme::dim())
                             .child(u),
                     )
@@ -784,13 +758,13 @@ impl Root {
         div()
             .flex_1()
             .min_w(TILE_MIN_W)
-            .p(px(24.))
-            .rounded(px(22.))
+            .p(px(22.))
+            .rounded(px(20.))
             .bg(theme::surf())
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().text_color(theme::muted()).child(label))
+            .child(div().truncate().text_color(theme::muted()).child(label))
             .child(value)
             .child(knob)
             .child(
@@ -801,8 +775,6 @@ impl Root {
                     .text_size(px(12.))
                     .text_color(theme::dim())
                     .child(div().flex_none().child(lo))
-                    // Nota intera su più righe invece che tagliata.
-                    .child(div().flex_1().min_w_0().text_center().child(note))
                     .child(div().flex_none().child(hi)),
             )
             .into_any_element()
@@ -814,42 +786,48 @@ impl Root {
         // Scelta della scheda video solo con più di una GPU.
         let gpus = &self.settings.gpus;
         let gpu_row = if gpus.len() > 1 {
-            let mut opts: Vec<(Option<usize>, SharedString)> = vec![(None, "Automatica".into())];
-            opts.extend(
-                gpus.iter()
-                    .enumerate()
-                    .map(|(i, n)| (Some(i), SharedString::from(n.clone()))),
-            );
+            let labels: Vec<SharedString> = std::iter::once("Automatica".into())
+                .chain(gpus.iter().map(|n| SharedString::from(n.clone())))
+                .collect();
             let current = cfg
                 .gpu
                 .as_ref()
                 .and_then(|g| gpus.iter().position(|n| n == g));
             let names = gpus.clone();
-            let r = row(
+            let r = option(
                 "Scheda video",
                 Some(if cfg!(windows) {
                     "Cattura e codifica. Automatica = la predefinita di Windows"
                 } else {
                     "Codifica. Automatica = la prima scheda video del sistema"
                 }),
-                segmented(
+                dropdown(
                     "gpu",
-                    &opts,
-                    current,
-                    move |this, v, cx| {
-                        let name = v.map(|i| names[i].clone());
+                    &labels,
+                    current.map_or(0, |i| i + 1),
+                    self.settings.open_menu == Some("gpu"),
+                    |this, cx| {
+                        let s = &mut this.settings;
+                        s.open_menu = if s.open_menu == Some("gpu") {
+                            None
+                        } else {
+                            Some("gpu")
+                        };
+                        cx.notify();
+                    },
+                    move |this, i, cx| {
+                        let name = i.checked_sub(1).map(|i| names[i].clone());
                         this.change(|c| c.gpu = name, cx)
                     },
                     cx,
                 ),
-            )
-            .into_any_element();
+            );
             Some(r)
         } else {
             None
         };
         let mut rows = vec![
-            row(
+            option(
                 "Codec",
                 if cfg.encoder_device == EncoderDevice::Cpu {
                     Some("Con codifica sul processore solo H.264")
@@ -875,9 +853,8 @@ impl Root {
                     |this, v, cx| this.change(|c| c.codec = v, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Fotogrammi al secondo",
                 Some("Più fps, file più grandi a parità di bitrate"),
                 segmented(
@@ -892,9 +869,8 @@ impl Root {
                     |this, v, cx| this.change(|c| c.fps = v, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Dove sta il buffer",
                 Some(if cfg.buffer_on_disk {
                     "RAM fissa anche con buffer lunghi; il disco scrive di continuo"
@@ -908,9 +884,8 @@ impl Root {
                     |this, v, cx| this.change(|c| c.buffer_on_disk = v, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Codifica",
                 Some("Scheda video consigliata. Processore solo se non c'è altro: pesa sul gioco"),
                 segmented(
@@ -923,9 +898,8 @@ impl Root {
                     |this, v, cx| this.change(|c| c.encoder_device = v, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "In uso",
                 Some(if cfg.encoder_device == EncoderDevice::Cpu {
                     "Software: OpenH264, sempre in H.264"
@@ -939,8 +913,7 @@ impl Root {
                         theme::muted()
                     })
                     .child(encoder),
-            )
-            .into_any_element(),
+            ),
         ];
         // Codec e fps restano fuori; il resto nel gruppo "Avanzate", aperto
         // da solo se manca l'encoder della scheda video (c'è da guardarci).
@@ -958,43 +931,34 @@ impl Root {
 
     /// Riga che apre e chiude il gruppo "Avanzate".
     fn advanced_toggle(&mut self, open: bool, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("advanced")
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .py(px(16.))
-            .border_t_1()
-            .border_color(theme::line())
-            .cursor_pointer()
-            .child(
-                svg()
-                    .path(theme::icon("chev"))
-                    .size(px(16.))
-                    .flex_none()
-                    .text_color(theme::muted())
-                    .with_transformation(gpui::Transformation::rotate(gpui::radians(if open {
-                        0.0
-                    } else {
-                        -std::f32::consts::FRAC_PI_2
-                    }))),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Avanzate"),
-            )
-            .child(
-                div().min_w_0().truncate().text_color(theme::dim()).child(
-                    "Scheda video, codifica, dove sta il buffer. Di solito non serve toccarle.",
-                ),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.advanced_open = !this.settings.advanced_open;
-                cx.notify();
-            }))
-            .into_any_element()
+        option(
+            "Avanzate",
+            Some("Scheda video, codifica, dove sta il buffer. Di solito non serve toccarle"),
+            div()
+                .id("advanced")
+                .size(px(36.))
+                .rounded_full()
+                .bg(theme::raised())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::line_strong()))
+                .child(
+                    svg()
+                        .path(theme::icon("chev"))
+                        .size(px(16.))
+                        .text_color(theme::bone())
+                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                            if open { 0.5 } else { 0.0 },
+                        ))),
+                )
+                .tooltip(super::shell::tip(if open { "Chiudi" } else { "Mostra" }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.advanced_open = !this.settings.advanced_open;
+                    cx.notify();
+                })),
+        )
     }
 
     fn audio_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1014,7 +978,7 @@ impl Root {
                 let labels: Vec<SharedString> =
                     opts.iter().map(|(_, l)| l.clone().into()).collect();
                 let choices: Vec<DeviceChoice> = opts.into_iter().map(|(c, _)| c).collect();
-                row(
+                option(
                     label,
                     Some(note),
                     dropdown(
@@ -1053,7 +1017,6 @@ impl Root {
                         cx,
                     ),
                 )
-                .into_any_element()
             };
         let mut rows = vec![
             device_row(
@@ -1064,34 +1027,30 @@ impl Root {
                 cx,
             ),
             device_row("Microfono", "La tua voce", "mic", true, cx),
-            row(
+            option(
                 "Tracce audio",
                 Some(if one_source {
                     "Con una sola sorgente il file ha una traccia"
                 } else {
-                    "Separate servono per l'editor"
+                    "Separate: mix, gioco e microfono, per l'editor"
                 }),
                 segmented(
                     "tracks",
                     &[
-                        (AudioMode::Single, "Traccia unica".into()),
-                        (
-                            AudioMode::Separate,
-                            "Tracce separate (mix, gioco, microfono)".into(),
-                        ),
+                        (AudioMode::Single, "Unica".into()),
+                        (AudioMode::Separate, "Separate".into()),
                     ],
                     mode,
                     |this, v, cx| this.change(|c| c.audio_mode = v, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
+            ),
         ];
         if let Some(note) = self.buffer.audio_note.clone() {
             rows.push(
                 div()
+                    .pb(px(12.))
                     .text_color(theme::danger())
-                    .text_size(px(12.))
                     .child(note)
                     .into_any_element(),
             );
@@ -1099,68 +1058,64 @@ impl Root {
         rows
     }
 
-    fn hotkey_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn saved_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let cfg = self.settings.cfg.clone();
-        let volume = self.knob(Knob::Volume, cx);
-        let volume_value = self.value_field(
-            Knob::Volume,
-            format!("{} %", Knob::Volume.get(&cfg)),
-            "volume",
-            cx,
-        );
-        vec![
-            row(
-                "Tasto per salvare",
-                Some("Funziona anche dentro i giochi"),
-                self.hotkey_field(&cfg.hotkey, cx),
-            )
-            .into_any_element(),
-            row(
-                "Suono",
-                Some("Dopo il salvataggio"),
+        let mut rows = vec![option(
+            "Suono di conferma",
+            Some("Dopo il salvataggio"),
+            toggle(
+                "sound",
+                cfg.sound,
+                "",
+                |this, _, cx| this.change(|c| c.sound = !c.sound, cx),
+                cx,
+            ),
+        )];
+        if cfg.sound {
+            let volume = self.knob(Knob::Volume, cx);
+            let value = self.volume_value(cx);
+            rows.push(option(
+                "Volume del suono",
+                None,
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(toggle(
-                        "sound",
-                        cfg.sound,
-                        "Suono di conferma",
-                        |this, _, cx| this.change(|c| c.sound = !c.sound, cx),
-                        cx,
-                    ))
-                    .when(cfg.sound, |d| d.child(volume_value).child(volume)),
-            )
-            .into_any_element(),
-            row(
+                    .items_center()
+                    .gap(px(14.))
+                    .child(div().w(px(130.)).child(volume))
+                    .child(div().min_w(px(56.)).flex().justify_end().child(value)),
+            ));
+        }
+        rows.extend([
+            option(
                 "Notifica",
                 Some("In alto a destra, sopra il gioco"),
                 toggle(
                     "notify",
                     cfg.notify,
-                    "Mostra la notifica",
+                    "",
                     |this, _, cx| this.change(|c| c.notify = !c.notify, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Clip senza ripetizioni",
                 Some("Ogni clip parte da dove finiva la precedente"),
                 toggle(
                     "reset",
                     cfg.reset_after_save,
-                    "Dopo il salvataggio il buffer riparte da zero",
+                    "",
                     |this, _, cx| this.change(|c| c.reset_after_save = !c.reset_after_save, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-        ]
+            ),
+        ]);
+        rows
     }
 
-    /// Tasto per salvare: clic, poi si preme la combinazione. Esc annulla.
-    fn hotkey_field(&mut self, current: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// Tasto per salvare in grande. "Cambia tasto", poi si preme la
+    /// combinazione; Esc annulla.
+    fn hotkey_tile(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let key = self.settings.cfg.hotkey.clone();
         let capturing = self.settings.capture.is_some();
         let focus = self
             .settings
@@ -1169,39 +1124,59 @@ impl Root {
             .unwrap_or_else(|| cx.focus_handle());
         let focus_click = focus.clone();
         div()
+            .w(px(360.))
+            .flex_none()
+            .p(px(22.))
+            .rounded(px(20.))
+            .bg(theme::surf())
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .items_start()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_color(theme::muted())
+                    .child("Tasto per salvare, anche dentro i giochi"),
+            )
+            .child(
+                div()
+                    .h(px(56.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .font_family(theme::DISPLAY)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(match key.chars().count() {
+                        0..=6 => 52.,
+                        7..=11 => 38.,
+                        _ => 28.,
+                    }))
+                    .when(capturing, |d| d.text_color(theme::dim()))
+                    .child(key),
+            )
             .child(
                 div()
                     .id("hotkey")
                     .key_context("HotkeyCapture")
                     .track_focus(&focus)
-                    .h(px(32.))
-                    .px(px(10.))
+                    .h(px(36.))
+                    .px(px(16.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .rounded(px(8.))
+                    .rounded_full()
                     .border_1()
+                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .when(capturing, |d| {
-                        d.border_color(theme::bone()).bg(theme::graphite())
+                        d.border_color(theme::bone())
+                            .text_color(theme::muted())
+                            .child("Premi i tasti… (Esc annulla)")
                     })
                     .when(!capturing, |d| {
-                        d.border_color(theme::line())
-                            .hover(|s| s.border_color(theme::line_strong()))
-                    })
-                    .when(capturing, |d| {
-                        d.child(
-                            div()
-                                .text_color(theme::muted())
-                                .child("Premi i tasti… (Esc annulla)"),
-                        )
-                    })
-                    .when(!capturing, |d| {
-                        d.child(kbd(current, false))
-                            .child(div().text_color(theme::dim()).child("Clic per cambiarlo"))
+                        d.border_color(theme::raised())
+                            .bg(theme::raised())
+                            .hover(|s| s.bg(theme::line_strong()))
+                            .child("Cambia tasto")
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&focus_click);
@@ -1251,7 +1226,7 @@ impl Root {
         cx.notify();
     }
 
-    fn saving_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn folder_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let root = self
             .settings
             .cfg
@@ -1259,36 +1234,21 @@ impl Root {
             .clone()
             .unwrap_or_else(default_save_root);
         let open = root.clone();
-        vec![
-            row(
-                "Cartella delle clip",
-                Some("Una sottocartella per gioco"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(px(12.))
-                            .child(root.display().to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                button("folder-change", "Cambia…")
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
-                            )
-                            .child(button("folder-open", "Apri").on_click(move |_, _, _| {
-                                let _ = std::fs::create_dir_all(&open);
-                                crate::shell_ops::open_file(&open);
-                            })),
-                    ),
-            )
-            .into_any_element(),
-        ]
+        vec![option(
+            "Cartella delle clip",
+            Some(&format!("{}, una sottocartella per gioco", root.display())),
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    button("folder-change", "Cambia…")
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                )
+                .child(button("folder-open", "Apri").on_click(move |_, _, _| {
+                    let _ = std::fs::create_dir_all(&open);
+                    crate::shell_ops::open_file(&open);
+                })),
+        )]
     }
 
     /// Barra sopra l'elenco dei giochi: ricerca e filtro con i conteggi.
@@ -1350,7 +1310,6 @@ impl Root {
             .flex_wrap()
             .items_center()
             .gap(px(12.))
-            .mb(px(12.))
             .child(
                 div()
                     .id("games-search")
@@ -1391,7 +1350,7 @@ impl Root {
         if let Some((input, _)) = &self.settings.games_search {
             return input.clone();
         }
-        let input = cx.new(|cx| TextInput::new("Cerca per nome o .exe", cx));
+        let input = cx.new(|cx| TextInput::new("Nome o .exe", cx));
         let sub = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
             if *ev == InputEvent::Changed {
                 cx.notify();
@@ -1725,7 +1684,7 @@ impl Root {
                 .into();
             }
         }
-        row(
+        option(
             "Tema",
             Some(note.as_ref()),
             segmented(
@@ -1752,7 +1711,7 @@ impl Root {
     fn app_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         vec![
             self.theme_row(cx),
-            row(
+            option(
                 if cfg!(windows) {
                     "Avvio con Windows"
                 } else {
@@ -1762,11 +1721,7 @@ impl Root {
                 toggle(
                     "autostart",
                     self.settings.autostart,
-                    if cfg!(windows) {
-                        "Avvia Clipping con Windows"
-                    } else {
-                        "Avvia Clipping all'accesso"
-                    },
+                    "",
                     |this, _, cx| {
                         let want = !this.settings.autostart;
                         match crate::autostart::autostart_set(want) {
@@ -1784,40 +1739,41 @@ impl Root {
                     },
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+        ]
+    }
+
+    fn update_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        vec![
+            option(
                 "Aggiornamenti automatici",
                 Some("Scarica da solo le nuove build e chiede di riavviare"),
                 toggle(
                     "auto-update",
                     self.settings.cfg.auto_update,
-                    "Aggiornamenti automatici",
+                    "",
                     |this, _, cx| this.change(|c| c.auto_update = !c.auto_update, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Build di prova (Beta)",
                 Some("Riceve subito le build nuove, anche quelle non ancora provate"),
                 toggle(
                     "beta-updates",
                     self.settings.cfg.beta_updates,
-                    "Build di prova (Beta)",
+                    "",
                     |this, _, cx| this.change(|c| c.beta_updates = !c.beta_updates, cx),
                     cx,
                 ),
-            )
-            .into_any_element(),
-            row(
+            ),
+            option(
                 "Versione",
                 None,
                 div()
                     .font_family(theme::MONO)
                     .child(crate::updater::version()),
-            )
-            .into_any_element(),
+            ),
         ]
     }
 }
@@ -1994,14 +1950,26 @@ fn res_tip(h: u32, usable: bool) -> &'static str {
     }
 }
 
-fn estimate(label: &'static str, value: String) -> impl IntoElement {
-    div().flex().gap(px(6.)).child(label).child(
-        div()
-            .font_family(theme::MONO)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::bone())
-            .child(value),
-    )
+/// Due riquadri affiancati, alti ognuno quanto serve.
+fn two(a: gpui::Div, b: gpui::Div) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(16.))
+        .child(a.flex_1().min_w(px(400.)))
+        .child(b.flex_1().min_w(px(400.)))
+        .into_any_element()
+}
+
+fn lead(text: &'static str) -> AnyElement {
+    div()
+        .max_w(px(760.))
+        .text_size(px(14.))
+        .line_height(px(21.))
+        .text_color(theme::muted())
+        .child(text)
+        .into_any_element()
 }
 
 #[cfg(test)]

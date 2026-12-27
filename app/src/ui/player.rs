@@ -1,5 +1,6 @@
-//! Pagina Player: riproduzione interna della clip e taglio rapido (senza
-//! ricodifica, salvato come nuova clip).
+//! Player dentro la schermata Clip: il video si carica solo quando serve
+//! (play o taglio) e si libera cambiando clip. Il taglio rapido salva una
+//! nuova clip senza ricodifica.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -9,115 +10,116 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clipping_core::config::Config;
-use clipping_core::library::display_title;
-use clipping_core::playback::{Marks, fmt_tc, seek_by, trim_args, unique_name};
+use clipping_core::library::Clip;
+use clipping_core::playback::{MIN_CUT_US, Marks, seek_by, trim_args, unique_name};
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, Window, actions, canvas, div, img,
-    prelude::FluentBuilder, px, relative, svg,
+    AnyElement, App, Bounds, Context, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    MouseButton, ParentElement, Pixels, RenderImage, StatefulInteractiveElement, Styled, Window,
+    actions, canvas, div, prelude::FluentBuilder, px, relative, svg,
 };
 
+use super::clips::List;
+use super::menu::{LIB_KEYS, clip_by_id};
 use super::shell::{Page, Root, tip};
 use super::widgets::fraction_at;
 use super::{Ui, theme};
 use crate::library::Job;
 use crate::player::Playback;
+use crate::ui_logic::clock;
 
-actions!(
-    player,
-    [PlayPause, SeekBack, SeekFwd, MarkIn, MarkOut, ClosePlayer]
-);
+actions!(player, [PlayPause, SeekBack, SeekFwd, MarkIn, MarkOut]);
 
-/// Passo di ←/→.
+/// Passo di Maiusc+←/→.
 const STEP_US: i64 = 5_000_000;
+/// Larghezza delle maniglie del taglio.
+const HANDLE: f32 = 12.0;
 
+/// Valgono sulla clip in grande: fuori da lì i tasti non fanno nulla.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("space", PlayPause, Some("Player")),
-        KeyBinding::new("left", SeekBack, Some("Player")),
-        KeyBinding::new("right", SeekFwd, Some("Player")),
-        KeyBinding::new("i", MarkIn, Some("Player")),
-        KeyBinding::new("o", MarkOut, Some("Player")),
-        KeyBinding::new("escape", ClosePlayer, Some("Player")),
+        KeyBinding::new("space", PlayPause, Some(LIB_KEYS)),
+        KeyBinding::new("shift-left", SeekBack, Some(LIB_KEYS)),
+        KeyBinding::new("shift-right", SeekFwd, Some(LIB_KEYS)),
+        KeyBinding::new("i", MarkIn, Some(LIB_KEYS)),
+        KeyBinding::new("o", MarkOut, Some(LIB_KEYS)),
     ]);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Drag {
     Seek,
+    Start,
+    End,
     Volume,
+}
+
+/// Comandi sotto il video: ci sono anche a player chiuso.
+pub struct Controls {
+    volume: f32,
+    muted: bool,
+    track: Rc<Cell<Bounds<Pixels>>>,
+    vol_track: Rc<Cell<Bounds<Pixels>>>,
+    drag: Option<Drag>,
+}
+
+impl Controls {
+    pub fn load() -> Controls {
+        Controls {
+            volume: Config::load(&crate::app::config_path()).player_volume,
+            muted: false,
+            track: Rc::default(),
+            vol_track: Rc::default(),
+            drag: None,
+        }
+    }
+
+    fn level(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
 }
 
 pub struct PlayerView {
     pub id: i64,
     path: PathBuf,
     pb: Playback,
-    frame: Option<Arc<RenderImage>>,
+    pub frame: Option<Arc<RenderImage>>,
     marks: Marks,
-    trim: bool,
-    volume: f32,
-    muted: bool,
-    focus: FocusHandle,
-    track: Rc<Cell<Bounds<Pixels>>>,
-    vol_track: Rc<Cell<Bounds<Pixels>>>,
-    drag: Option<Drag>,
     /// Taglio in corso: si annulla alzando il flag.
     saving: Option<Arc<AtomicBool>>,
 }
 
 impl Root {
-    /// Apre la clip nel player; con `trim` mostra subito il taglio rapido.
-    pub(super) fn open_player(
-        &mut self,
-        id: i64,
-        trim: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(clip) = cx
-            .global::<Ui>()
-            .library
-            .snapshot()
-            .iter()
-            .find(|c| c.id == id)
-            .cloned()
-        else {
-            return;
+    /// Carica la clip in grande, ferma all'inizio. `false` se non si apre.
+    fn load_player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.clips.shown.filter(|_| self.on_stage()) else {
+            return false;
         };
+        if self.player.as_ref().is_some_and(|p| p.id == id) {
+            return true;
+        }
         self.close_player(window, cx);
-        let pb = match Playback::open(&clip.path) {
+        let Some(clip) = clip_by_id(cx, id) else {
+            return false;
+        };
+        let mut pb = match Playback::open(&clip.path) {
             Ok(p) => p,
             Err(e) => {
                 self.show_error(format!("Impossibile aprire la clip: {e}"), cx);
-                return;
+                return false;
             }
         };
-        let dur = pb.duration_us();
-        let focus = cx.focus_handle();
-        focus.focus(window);
-        let mut pb = pb;
         pb.seek(0);
-        let volume = Config::load(&crate::app::config_path()).player_volume;
-        pb.set_volume(volume);
+        pb.set_volume(self.controls.level());
         self.player = Some(PlayerView {
             id,
             path: clip.path.clone(),
+            marks: Marks::full(pb.duration_us()),
             pb,
             frame: None,
-            marks: Marks::full(dur),
-            trim,
-            volume,
-            muted: false,
-            focus,
-            track: Rc::default(),
-            vol_track: Rc::default(),
-            drag: None,
             saving: None,
         });
+        // Una clip nuova appena salvata non deve prendere il posto di questa.
         self.selected = Some(id);
-        self.menu = None;
-        self.page = Page::Player;
         cx.notify();
         // Giro di aggiornamento: finisce quando il player si chiude.
         cx.spawn_in(window, async move |this, cx| {
@@ -126,7 +128,7 @@ impl Root {
                     .timer(Duration::from_millis(8))
                     .await;
                 let alive = this
-                    .update_in(cx, |r, window, cx| r.player_tick(window, cx))
+                    .update_in(cx, |r, window, cx| r.player_tick(id, window, cx))
                     .unwrap_or(false);
                 if !alive {
                     break;
@@ -134,34 +136,50 @@ impl Root {
             }
         })
         .detach();
+        true
+    }
+
+    /// Clip in grande e subito in riproduzione.
+    pub(super) fn watch(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        // Dai progetti la clip può non essere nell'elenco filtrato.
+        if !self.clips.nav.contains(&id) || self.page != Page::Clips {
+            self.clips.list = List::All;
+            self.clips.game = None;
+            self.search.update(cx, |t, cx| t.replace_text("", cx));
+        }
+        self.show_stage(id, window, cx);
+        self.clips.shown = Some(id);
+        if self.load_player(window, cx)
+            && let Some(p) = self.player.as_mut()
+        {
+            p.pb.play();
+        }
     }
 
     /// Chiude il player e libera il frame dalla GPU.
     pub(super) fn close_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut p) = self.player.take() {
-            if let Some(s) = &p.saving {
-                s.store(true, Ordering::Release);
-            }
             if let Some(f) = p.frame.take() {
                 cx.drop_image(f, Some(window));
             }
-            if self.page == Page::Player {
-                self.page = Page::Library;
-            }
-            self.focus.focus(window);
             cx.notify();
         }
     }
 
-    fn player_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.page != Page::Player {
-            // Uscita dalla pagina (es. dalla sidebar): si libera tutto.
-            self.close_player(window, cx);
-            return false;
-        }
+    fn player_tick(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let shown = self.clips.shown.filter(|_| self.on_stage());
         let Some(p) = self.player.as_mut() else {
             return false;
         };
+        if p.id != id {
+            return false;
+        }
+        if shown != Some(id) {
+            // Altra clip o altra pagina: si libera tutto. Un taglio già
+            // avviato finisce lo stesso.
+            self.close_player(window, cx);
+            return false;
+        }
         let (w, h) = p.pb.size();
         let mut changed = p.pb.is_playing();
         if let Some((_, bgra)) = p.pb.poll()
@@ -184,86 +202,140 @@ impl Root {
         true
     }
 
-    fn with_player(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut PlayerView)) {
-        if let Some(p) = self.player.as_mut() {
+    /// Sulla clip in grande, caricandola se serve.
+    fn with_player(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut PlayerView),
+    ) {
+        let covered = self.menu.is_some()
+            || self.props.is_some()
+            || self.upload_dlg.is_some()
+            || self.rename.is_some();
+        if !covered
+            && self.load_player(window, cx)
+            && let Some(p) = self.player.as_mut()
+        {
             f(p);
             cx.notify();
         }
     }
 
-    pub(super) fn on_play_pause(&mut self, _: &PlayPause, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| p.pb.toggle());
+    pub(super) fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_player(window, cx, |p| p.pb.toggle());
     }
 
-    pub(super) fn on_seek_back(&mut self, _: &SeekBack, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            let to = seek_by(p.pb.position_us(), -STEP_US, p.pb.duration_us());
+    pub(super) fn on_play_pause(
+        &mut self,
+        _: &PlayPause,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_play(window, cx);
+    }
+
+    fn jump(&mut self, by: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_player(window, cx, |p| {
+            let to = seek_by(p.pb.position_us(), by, p.pb.duration_us());
             p.pb.seek(to);
         });
     }
 
-    pub(super) fn on_seek_fwd(&mut self, _: &SeekFwd, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            let to = seek_by(p.pb.position_us(), STEP_US, p.pb.duration_us());
-            p.pb.seek(to);
-        });
+    pub(super) fn on_seek_back(&mut self, _: &SeekBack, w: &mut Window, cx: &mut Context<Self>) {
+        self.jump(-STEP_US, w, cx);
     }
 
-    pub(super) fn on_mark_in(&mut self, _: &MarkIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            p.trim = true;
+    pub(super) fn on_seek_fwd(&mut self, _: &SeekFwd, w: &mut Window, cx: &mut Context<Self>) {
+        self.jump(STEP_US, w, cx);
+    }
+
+    pub(super) fn on_mark_in(&mut self, _: &MarkIn, w: &mut Window, cx: &mut Context<Self>) {
+        self.with_player(w, cx, |p| {
             let d = p.pb.duration_us();
             p.marks.set_start(p.pb.position_us(), d);
         });
     }
 
-    pub(super) fn on_mark_out(&mut self, _: &MarkOut, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            p.trim = true;
+    pub(super) fn on_mark_out(&mut self, _: &MarkOut, w: &mut Window, cx: &mut Context<Self>) {
+        self.with_player(w, cx, |p| {
             let d = p.pb.duration_us();
             p.marks.set_end(p.pb.position_us(), d);
         });
     }
 
-    pub(super) fn on_close_player(
-        &mut self,
-        _: &ClosePlayer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_player(window, cx);
+    /// Esc: prima toglie il taglio, poi ferma il video. `false` se non c'era
+    /// niente da chiudere.
+    pub(super) fn leave_player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.on_stage() {
+            return false;
+        }
+        match self.player.as_mut() {
+            Some(p) if p.saving.is_some() => true,
+            Some(p) if !p.marks.is_full(p.pb.duration_us()) => {
+                p.marks = Marks::full(p.pb.duration_us());
+                cx.notify();
+                true
+            }
+            Some(_) => {
+                self.close_player(window, cx);
+                true
+            }
+            None => false,
+        }
     }
 
-    /// Mouse mosso sulla finestra: trascinamento di barra o volume.
+    /// Mouse mosso sulla finestra: barra, maniglie del taglio o volume.
     pub(super) fn player_mouse_move(&mut self, x: Pixels, pressed: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.controls.drag else {
+            return;
+        };
+        if !pressed {
+            return self.player_mouse_up();
+        }
+        self.drag_controls(drag, x, cx);
+    }
+
+    fn drag_controls(&mut self, drag: Drag, x: Pixels, cx: &mut Context<Self>) {
+        cx.notify();
+        if drag == Drag::Volume {
+            self.controls.volume = fraction_at(self.controls.vol_track.get(), x);
+            self.controls.muted = false;
+            self.apply_volume();
+            return;
+        }
         let Some(p) = self.player.as_mut() else {
             return;
         };
-        match (p.drag, pressed) {
-            (Some(Drag::Seek), true) => {
-                let f = fraction_at(p.track.get(), x);
-                p.pb.seek((f as f64 * p.pb.duration_us() as f64) as i64);
-                cx.notify();
+        let dur = p.pb.duration_us();
+        let us = (f64::from(fraction_at(self.controls.track.get(), x)) * dur as f64) as i64;
+        // Il video segue la maniglia: si vede dove cade il taglio.
+        let at = match drag {
+            Drag::Start => {
+                p.marks.start_us = us.min(p.marks.end_us - MIN_CUT_US).max(0);
+                p.marks.start_us
             }
-            (Some(Drag::Volume), true) => {
-                p.volume = fraction_at(p.vol_track.get(), x);
-                p.muted = false;
-                p.pb.set_volume(p.volume);
-                cx.notify();
+            Drag::End => {
+                p.marks.end_us = us.max(p.marks.start_us + MIN_CUT_US).min(dur);
+                p.marks.end_us
             }
-            (Some(_), false) => self.player_mouse_up(),
-            _ => {}
+            _ => us,
+        };
+        p.pb.seek(at);
+    }
+
+    fn apply_volume(&self) {
+        if let Some(p) = &self.player {
+            p.pb.set_volume(self.controls.level());
         }
     }
 
     pub(super) fn player_mouse_up(&mut self) {
-        if let Some(p) = self.player.as_mut()
-            && matches!(p.drag.take(), Some(Drag::Volume))
-        {
+        if self.controls.drag.take() == Some(Drag::Volume) {
             // Lo stesso volume alla prossima clip.
             let path = crate::app::config_path();
             let mut cfg = Config::load(&path);
-            cfg.player_volume = p.volume;
+            cfg.player_volume = self.controls.volume;
             if let Err(e) = cfg.save(&path) {
                 crate::log_msg(&format!("config: salvataggio: {e}"));
             }
@@ -280,12 +352,13 @@ impl Root {
         let dur = p.pb.duration_us();
         if p.marks.is_full(dur) {
             self.show_error(
-                "Scegli inizio e fine del taglio con I e O (o con i tasti sotto la barra).".into(),
+                "Scegli inizio e fine del taglio con le maniglie sotto il video, o con I e O."
+                    .into(),
                 cx,
             );
             return;
         }
-        let src = p.path.clone();
+        let (id, src) = (p.id, p.path.clone());
         let dir = src.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let stem = src
             .file_stem()
@@ -310,7 +383,9 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |r, cx| {
-                if let Some(p) = r.player.as_mut() {
+                let here = r.player.as_mut().filter(|p| p.id == id);
+                let retry = here.is_some();
+                if let Some(p) = here {
                     p.saving = None;
                 }
                 match res {
@@ -323,6 +398,8 @@ impl Root {
                         r.show_info(format!("Taglio salvato: {name}"), cx);
                     }
                     Err(e) if e == "annullato" => {}
+                    // Senza più la clip aperta non c'è niente da riprovare.
+                    Err(e) if !retry => r.show_error(format!("Taglio non riuscito: {e}"), cx),
                     Err(e) => r.show_error_action(
                         "Taglio non riuscito",
                         e.to_string(),
@@ -336,61 +413,84 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_player(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(p) = self.player.as_ref() else {
-            return div().into_any_element();
-        };
-        let clip = cx
-            .global::<Ui>()
-            .library
-            .snapshot()
-            .iter()
-            .find(|c| c.id == p.id)
-            .cloned();
-        let title = clip.as_ref().map(display_title).unwrap_or_default();
-        let sub = clip.as_ref().map(|c| c.game.clone()).unwrap_or_default();
-        let star_id = p.id;
-        let star_label = if clip.as_ref().is_some_and(|c| c.favorite) {
-            "Preferita"
-        } else {
-            "Aggiungi alle preferite"
-        };
-        let dur = p.pb.duration_us();
-        let pos = p.pb.position_us();
-        let playing = p.pb.is_playing();
-        let frac = |us: i64| {
-            if dur > 0 {
-                (us as f32 / dur as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        };
-
-        let video = div()
-            .flex_1()
-            .min_h_0()
-            .rounded(px(12.))
-            .bg(gpui::rgb(0x0d0e11))
-            .overflow_hidden()
+    /// Riga sotto il video: play, tempo, barra con le maniglie del taglio e
+    /// volume, o i tasti del taglio quando le maniglie sono state spostate.
+    pub(super) fn render_controls(&mut self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.player.as_ref().filter(|p| p.id == clip.id);
+        let dur = p.map_or(clip.duration_ms as i64 * 1000, |p| p.pb.duration_us());
+        let pos = p.map_or(0, |p| p.pb.position_us());
+        let playing = p.is_some_and(|p| p.pb.is_playing());
+        let saving = p.is_some_and(|p| p.saving.is_some());
+        let marks = p.map_or(Marks::full(dur), |p| p.marks);
+        // Finché si trascina la barra resta com'è: cambiando larghezza la
+        // maniglia scapperebbe da sotto il mouse.
+        let cutting = !marks.is_full(dur) && self.controls.drag.is_none();
+        div()
             .flex()
+            .flex_none()
             .items_center()
-            .justify_center()
-            .when_some(p.frame.clone(), |d, f| {
-                d.child(img(f).size_full().object_fit(ObjectFit::Contain))
+            .gap(px(14.))
+            .h(px(40.))
+            .child(play_button(playing, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(7.))
+                    .font_family(theme::MONO)
+                    .text_size(px(13.))
+                    .text_color(theme::muted())
+                    .child(div().text_color(theme::bone()).child(clock(if cutting {
+                        marks.end_us - marks.start_us
+                    } else {
+                        pos
+                    })))
+                    .child(if cutting {
+                        "di taglio".to_string()
+                    } else {
+                        format!("/ {}", clock(dur))
+                    }),
+            )
+            .child(self.track(dur, pos, marks, cx))
+            .child(if cutting || saving {
+                trim_buttons(saving, cx).into_any_element()
+            } else {
+                self.volume(cx).into_any_element()
             })
-            .id("player-video")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.with_player(cx, |p| p.pb.toggle());
-            }));
+            .into_any_element()
+    }
 
-        // Barra: tratto del taglio in bianco osso tenue, avanzamento pieno.
-        let cell = p.track.clone();
-        let (ms, me) = (frac(p.marks.start_us), frac(p.marks.end_us));
-        let bar = div()
-            .id("player-bar")
+    /// Barra alta: il tratto che resta è chiaro, con una maniglia per parte.
+    fn track(&self, dur: i64, pos: i64, marks: Marks, cx: &mut Context<Self>) -> impl IntoElement {
+        let frac = |us: i64| (us as f64 / dur.max(1) as f64).clamp(0.0, 1.0) as f32;
+        let (ms, me) = (frac(marks.start_us), frac(marks.end_us));
+        let cell = self.controls.track.clone();
+        let handle = |id: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .w(px(HANDLE))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme::bone())
+                .cursor_ew_resize()
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(12.))
+                        .rounded_full()
+                        .bg(theme::graphite()),
+                )
+                .tooltip(tip(text))
+        };
+        div()
+            .id("track")
             .relative()
-            .h(px(26.))
-            .w_full()
+            .flex_1()
+            .min_w_0()
+            .h(px(40.))
             .cursor_pointer()
             .child(
                 canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
@@ -404,84 +504,71 @@ impl Root {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(11.))
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(theme::line()),
-            )
-            .when(p.trim, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(5.))
-                        .h(px(16.))
-                        .left(relative(ms))
-                        .w(relative((me - ms).max(0.0)))
-                        .rounded(px(4.))
-                        .bg(gpui::rgba(0xf2ece433))
-                        .border_x_2()
-                        .border_color(theme::bone()),
-                )
-            })
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(11.))
-                    .h(px(4.))
-                    .w(relative(frac(pos)))
-                    .rounded_full()
-                    .bg(theme::bone()),
+                    .top(px(4.))
+                    .h(px(32.))
+                    .rounded(px(9.))
+                    .bg(theme::surf()),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(5.))
+                    .top(px(4.))
+                    .h(px(32.))
+                    .left(relative(ms))
+                    .w(relative((me - ms).max(0.0)))
+                    .rounded(px(9.))
+                    .border_2()
+                    .border_color(theme::bone())
+                    .bg(theme::line_strong())
+                    .flex()
+                    .justify_between()
+                    .child(handle("trim-in", "Inizio del taglio (I)").rounded_l(px(6.)))
+                    .child(handle("trim-out", "Fine del taglio (O)").rounded_r(px(6.))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
                     .left(relative(frac(pos)))
-                    .ml(px(-8.))
-                    .size(px(16.))
+                    .ml(px(-2.5))
+                    .w(px(5.))
+                    .h_full()
                     .rounded_full()
                     .bg(theme::bone())
-                    .border_2()
+                    .border_1()
                     .border_color(theme::graphite()),
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                    if let Some(p) = this.player.as_mut() {
-                        p.drag = Some(Drag::Seek);
-                        let f = fraction_at(p.track.get(), ev.position.x);
-                        p.pb.seek((f as f64 * p.pb.duration_us() as f64) as i64);
-                        cx.notify();
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    let b = this.controls.track.get();
+                    let x = f32::from(ev.position.x - b.origin.x);
+                    let w = f32::from(b.size.width);
+                    let (start, end) = (ms * w, me * w);
+                    let drag = if (start - 6.0..=start + HANDLE).contains(&x) {
+                        Drag::Start
+                    } else if (end - HANDLE..=end + 6.0).contains(&x) {
+                        Drag::End
+                    } else {
+                        Drag::Seek
+                    };
+                    if !this.load_player(window, cx) {
+                        return;
+                    }
+                    this.controls.drag = Some(drag);
+                    if drag == Drag::Seek {
+                        this.drag_controls(drag, ev.position.x, cx);
                     }
                 }),
-            );
-
-        let play = div()
-            .id("player-play")
-            .size(px(38.))
-            .flex_none()
-            .rounded_full()
-            .bg(theme::bone())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.9))
-            .child(
-                svg()
-                    .path(theme::icon(if playing { "pause" } else { "tri" }))
-                    .size(px(15.))
-                    .when(!playing, |s| s.ml(px(2.)))
-                    .text_color(theme::graphite()),
             )
-            .tooltip(tip("Riproduci o metti in pausa (Spazio)"))
-            .on_click(cx.listener(|this, _, _, cx| this.with_player(cx, |p| p.pb.toggle())));
+    }
 
-        let vol_cell = p.vol_track.clone();
-        let vol = if p.muted { 0.0 } else { p.volume };
-        let volume = div()
+    fn volume(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let vol = self.controls.level();
+        let cell = self.controls.vol_track.clone();
+        div()
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(8.))
             .child(
@@ -494,22 +581,26 @@ impl Root {
                             .size(px(18.))
                             .text_color(theme::muted()),
                     )
+                    .tooltip(tip(if vol == 0.0 {
+                        "Riattiva l'audio"
+                    } else {
+                        "Togli l'audio"
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_player(cx, |p| {
-                            p.muted = !p.muted;
-                            p.pb.set_volume(if p.muted { 0.0 } else { p.volume });
-                        })
+                        this.controls.muted = !this.controls.muted;
+                        this.apply_volume();
+                        cx.notify();
                     })),
             )
             .child(
                 div()
                     .id("player-vol")
                     .relative()
-                    .w(px(90.))
+                    .w(px(72.))
                     .h(px(20.))
                     .cursor_pointer()
                     .child(
-                        canvas(move |b, _, _| vol_cell.set(b), |_, _, _, _| {})
+                        canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
                             .absolute()
                             .top_0()
                             .left_0()
@@ -523,7 +614,7 @@ impl Root {
                             .top(px(8.))
                             .h(px(4.))
                             .rounded_full()
-                            .bg(theme::line()),
+                            .bg(theme::line_strong()),
                     )
                     .child(
                         div()
@@ -538,181 +629,93 @@ impl Root {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                            if let Some(p) = this.player.as_mut() {
-                                p.drag = Some(Drag::Volume);
-                                p.volume = fraction_at(p.vol_track.get(), ev.position.x);
-                                p.muted = false;
-                                p.pb.set_volume(p.volume);
-                                cx.notify();
-                            }
+                            this.controls.drag = Some(Drag::Volume);
+                            this.drag_controls(Drag::Volume, ev.position.x, cx);
                         }),
                     ),
-            );
-
-        let time = div()
-            .font_family(theme::MONO)
-            .text_size(px(12.))
-            .text_color(theme::dim())
-            .flex()
-            .child(div().text_color(theme::bone()).child(fmt_tc(pos)))
-            .child(format!(" / {}", fmt_tc(dur)));
-
-        let trim_box: AnyElement = if p.trim {
-            let saving = p.saving.is_some();
-            let len = p.marks.end_us - p.marks.start_us;
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .font_family(theme::MONO)
-                        .text_size(px(12.))
-                        .text_color(theme::muted())
-                        .mr(px(6.))
-                        .child(format!(
-                            "{} → {}  ({})",
-                            fmt_tc(p.marks.start_us),
-                            fmt_tc(p.marks.end_us),
-                            fmt_tc(len)
-                        )),
-                )
-                .child(
-                    small_button("trim-in", "Inizio qui", "I")
-                        .on_click(cx.listener(|this, _, w, cx| this.on_mark_in(&MarkIn, w, cx))),
-                )
-                .child(
-                    small_button("trim-out", "Fine qui", "O")
-                        .on_click(cx.listener(|this, _, w, cx| this.on_mark_out(&MarkOut, w, cx))),
-                )
-                .child(if saving {
-                    small_button("trim-cancel", "Annulla salvataggio", "")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(s) = this.player.as_ref().and_then(|p| p.saving.as_ref()) {
-                                s.store(true, Ordering::Release);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    primary_button("trim-save", "scissor", "Salva taglio")
-                        .tooltip(tip(
-                            "Salva il tratto scelto come nuova clip, senza ricodificare",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_trim(cx)))
-                        .into_any_element()
-                })
-                .into_any_element()
-        } else {
-            small_button("trim-open", "Taglio rapido", "")
-                .on_click(cx.listener(|this, _, _, cx| this.with_player(cx, |p| p.trim = true)))
-                .into_any_element()
-        };
-
-        let back = div()
-            .id("player-back")
-            .h(px(32.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded_full()
-            .text_color(theme::muted())
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::hover()).text_color(theme::bone()))
-            .child(
-                svg()
-                    .path(theme::icon("back"))
-                    .size(px(15.))
-                    .text_color(theme::muted()),
             )
-            .child("Libreria")
-            .tooltip(tip("Torna alla libreria (Esc)"))
-            .on_click(cx.listener(|this, _, w, cx| this.close_player(w, cx)));
-
-        div()
-            .key_context("Player")
-            .track_focus(&p.focus)
-            .on_action(cx.listener(Self::on_play_pause))
-            .on_action(cx.listener(Self::on_seek_back))
-            .on_action(cx.listener(Self::on_seek_fwd))
-            .on_action(cx.listener(Self::on_mark_in))
-            .on_action(cx.listener(Self::on_mark_out))
-            .on_action(cx.listener(Self::on_close_player))
-            .flex_1()
-            .min_h_0()
-            .px(px(super::shell::PAD))
-            .pt(px(10.))
-            .pb(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(back)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .line_height(px(18.))
-                            .child(
-                                div()
-                                    .font_family(theme::DISPLAY)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(15.))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(div().text_size(px(12.)).text_color(theme::dim()).child(sub)),
-                    )
-                    .child(div().flex_1())
-                    .child(small_button("player-star", star_label, "P").on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_favorite(vec![star_id], cx)),
-                    )),
-            )
-            .child(video)
-            .child(bar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .child(play)
-                    .child(time)
-                    .child(volume)
-                    .child(div().flex_1())
-                    .child(trim_box),
-            )
-            .into_any_element()
     }
 }
 
-/// Tasto secondario piccolo con eventuale scorciatoia.
-fn small_button(
-    id: &'static str,
-    label: &'static str,
-    key: &'static str,
-) -> gpui::Stateful<gpui::Div> {
+fn play_button(playing: bool, cx: &mut Context<Root>) -> impl IntoElement {
     div()
-        .id(id)
-        .h(px(32.))
-        .px(px(12.))
+        .id("player-play")
+        .size(px(40.))
+        .flex_none()
+        .rounded_full()
+        .bg(theme::bone())
         .flex()
         .items_center()
-        .gap(px(8.))
-        .rounded_full()
-        .border_1()
-        .border_color(theme::line_strong())
-        .text_color(theme::bone())
-        .font_weight(FontWeight::MEDIUM)
+        .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(theme::hover_strong()))
-        .child(label)
-        .when(!key.is_empty(), |d| d.child(super::shell::kbd_plain(key)))
+        .hover(|s| s.opacity(0.9))
+        .child(
+            svg()
+                .path(theme::icon(if playing { "pause" } else { "tri" }))
+                .size(px(15.))
+                .when(!playing, |s| s.ml(px(2.)))
+                .text_color(theme::graphite()),
+        )
+        .tooltip(tip(if playing {
+            "Pausa (Spazio)"
+        } else {
+            "Riproduci (Spazio). Maiusc+frecce: 5 secondi avanti o indietro"
+        }))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx)))
+}
+
+/// Maniglie spostate: si salva il taglio o si torna alla clip intera.
+fn trim_buttons(saving: bool, cx: &mut Context<Root>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .when(!saving, |d| {
+            d.child(
+                div()
+                    .id("trim-reset")
+                    .size(px(40.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(
+                        svg()
+                            .path(theme::icon("x"))
+                            .size(px(17.))
+                            .text_color(theme::muted()),
+                    )
+                    .tooltip(tip("Lascia perdere il taglio (Esc)"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.with_player(window, cx, |p| {
+                            p.marks = Marks::full(p.pb.duration_us());
+                        })
+                    })),
+            )
+            .child(
+                primary_button("trim-save", "scissor", "Salva taglio")
+                    .h(px(40.))
+                    .tooltip(tip(
+                        "Salva il tratto scelto come nuova clip, senza ricodificare",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.save_trim(cx))),
+            )
+        })
+        .when(saving, |d| {
+            d.child(
+                super::widgets::button("trim-cancel", "Annulla salvataggio").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(s) = this.player.as_ref().and_then(|p| p.saving.as_ref()) {
+                            s.store(true, Ordering::Release);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+        })
 }
 
 /// Tasto principale in bianco osso (l'arancio resta solo per il salvataggio F8).
