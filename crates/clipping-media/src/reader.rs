@@ -38,6 +38,9 @@ unsafe fn gpu_decodes_av1(_dev: *mut ff::AVBufferRef) -> bool {
 /// Frequenza dell'audio in uscita.
 pub const OUT_RATE: i32 = 48_000;
 
+/// Frame di `grab` che possono aspettare `collect`.
+const MAX_GRABBED: usize = 3;
+
 /// Un campione letto dal file.
 pub enum Sample {
     /// Frame BGRA top-down, stride `width * 4`, alpha 255.
@@ -93,6 +96,10 @@ pub struct Reader {
     /// Dopo un seek: campioni prima di questo tempo scartati.
     skip_before: i64,
     pending: VecDeque<Sample>,
+    /// `Some` dentro `grab`: qui i frame aspettano `collect`. Senza pixel se
+    /// li ha ancora la GPU.
+    grabbed: VecDeque<(i64, Option<Vec<u8>>)>,
+    grabbing: bool,
     eof: bool,
     drained: bool,
 }
@@ -240,6 +247,8 @@ impl Reader {
             video_on: true,
             skip_before: 0,
             pending: VecDeque::new(),
+            grabbed: VecDeque::new(),
+            grabbing: false,
             eof: false,
             drained: false,
         };
@@ -483,10 +492,67 @@ impl Reader {
             }
         }
         self.pending.clear();
+        self.forget_grabbed();
         self.skip_before = us;
         self.eof = false;
         self.drained = false;
         Ok(())
+    }
+
+    /// Avanti fino al frame che copre `us`, senza aspettare che la GPU l'abbia
+    /// convertito: lo dà `collect`, e intanto si può chiedere il prossimo.
+    /// `false` se il file è finito prima. Per i lettori senza audio.
+    pub fn grab(&mut self, us: i64) -> Result<bool> {
+        self.skip_to(us);
+        while self.grabbed.len() >= MAX_GRABBED {
+            self.collect();
+        }
+        self.grabbing = true;
+        let had = self.grabbed.len();
+        // Prima quelli che il decoder ha già: `receive_video` si ferma al primo
+        // buono, e un pacchetto nuovo a decoder pieno andrebbe perso.
+        // SAFETY: contesti aperti; pkt e frame allocati.
+        let mut r = unsafe { self.receive_video() };
+        while self.grabbed.len() == had && !self.drained && r.is_ok() {
+            // SAFETY: contesti aperti; pkt e frame allocati.
+            r = unsafe { self.step() };
+        }
+        self.grabbing = false;
+        r.map(|()| self.grabbed.len() > had)
+    }
+
+    /// Il più vecchio dei frame presi con `grab` ha già i pixel in RAM.
+    pub fn ready(&self) -> bool {
+        self.grabbed.front().is_some_and(|(_, b)| b.is_some())
+    }
+
+    /// Il più vecchio dei frame presi con `grab`: tempo e pixel.
+    pub fn collect(&mut self) -> Option<(i64, Vec<u8>)> {
+        let (pts, bgra) = self.grabbed.pop_front()?;
+        if let Some(b) = bgra {
+            return Some((pts, b));
+        }
+        #[cfg(windows)]
+        if let Some(v) = self.video.as_mut()
+            && let Some(g) = v.gpu.as_mut()
+        {
+            match g.collect() {
+                Ok(b) => return Some((pts, b)),
+                Err(_) => {
+                    v.gpu = None;
+                    v.gpu_broken = true;
+                }
+            }
+        }
+        None
+    }
+
+    fn forget_grabbed(&mut self) {
+        self.grabbed.clear();
+        #[cfg(windows)]
+        if let Some(g) = self.video.as_mut().and_then(|v| v.gpu.as_mut()) {
+            g.forget();
+        }
     }
 
     /// Prossimo campione in ordine di lettura; `None` a fine file.
@@ -583,9 +649,31 @@ impl Reader {
                     ff::av_frame_unref(self.frame);
                     continue;
                 }
+                #[cfg(windows)]
+                if self.grabbing
+                    && let Some(g) = gpu_out(v, self.frame, w, h, self.hw_device)
+                {
+                    let r = g.submit(self.frame);
+                    ff::av_frame_unref(self.frame);
+                    match r {
+                        Ok(()) => {
+                            self.grabbed.push_back((pts_us, None));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            // Quelli in corso si perdono, `collect` dà `None`.
+                            v.gpu = None;
+                            v.gpu_broken = true;
+                        }
+                    }
+                    continue;
+                }
                 let bgra = convert_video(v, self.frame, w, h, self.hw_device);
                 ff::av_frame_unref(self.frame);
-                if let Some(bgra) = bgra {
+                if self.grabbing {
+                    self.grabbed.push_back((pts_us, bgra));
+                    return Ok(());
+                } else if let Some(bgra) = bgra {
                     self.pending.push_back(Sample::Video { pts_us, bgra });
                 }
             }
@@ -648,6 +736,28 @@ impl Reader {
     }
 }
 
+/// Il convertitore su GPU, se `frame` sta lì e non ha già fallito.
+#[cfg(windows)]
+unsafe fn gpu_out(
+    v: &mut VideoDec,
+    frame: *const ff::AVFrame,
+    w: u32,
+    h: u32,
+    hw_device: *mut ff::AVBufferRef,
+) -> Option<&mut GpuOut> {
+    // SAFETY: frame valido per il chiamante.
+    if v.gpu_broken || unsafe { (*frame).format } != HW_PIX_FMT as i32 {
+        return None;
+    }
+    if v.gpu.is_none() {
+        match GpuOut::new(hw_device, w, h) {
+            Ok(g) => v.gpu = Some(g),
+            Err(_) => v.gpu_broken = true,
+        }
+    }
+    v.gpu.as_mut()
+}
+
 /// Frame decodificato → BGRA `w`×`h`. GPU se il frame è D3D11, altrimenti
 /// swscale. `None` se la conversione fallisce (il frame si salta).
 unsafe fn convert_video(
@@ -663,20 +773,12 @@ unsafe fn convert_video(
         let _ = hw_device;
         if (*frame).format == HW_PIX_FMT as i32 {
             #[cfg(windows)]
-            if !v.gpu_broken {
-                if v.gpu.is_none() {
-                    match GpuOut::new(hw_device, w, h) {
-                        Ok(g) => v.gpu = Some(g),
-                        Err(_) => v.gpu_broken = true,
-                    }
-                }
-                if let Some(g) = v.gpu.as_mut() {
-                    match g.convert(frame) {
-                        Ok(b) => return Some(b),
-                        Err(_) => {
-                            v.gpu = None;
-                            v.gpu_broken = true;
-                        }
+            if let Some(g) = gpu_out(v, frame, w, h, hw_device) {
+                match g.convert(frame) {
+                    Ok(b) => return Some(b),
+                    Err(_) => {
+                        v.gpu = None;
+                        v.gpu_broken = true;
                     }
                 }
             }

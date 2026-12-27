@@ -22,7 +22,7 @@ use clipping_gfx::{Compositor, DrawLayer};
 use clipping_media::{AacEncoder, AudioPick, Mp4Writer, Reader, Sample, StreamInfo, VideoEncoder};
 
 use super::grade::Luts;
-use super::preview::{ASrc, FineTimer, load_image};
+use super::preview::{ASrc, load_image};
 use super::text;
 
 /// Campioni per canale per blocco audio (un frame AAC).
@@ -242,7 +242,6 @@ fn run(
     progress: &AtomicI64,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let _timer = FineTimer::new();
     let (w, h) = ((p.width & !1).max(2), (p.height & !1).max(2));
     let fps = i64::from(p.fps.max(1));
     #[cfg(windows)]
