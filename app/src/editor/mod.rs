@@ -3,7 +3,9 @@
 
 pub mod codecs;
 pub mod export;
+pub mod gif;
 pub mod grade;
+pub mod memes;
 pub mod preview;
 #[cfg(windows)]
 pub mod text;

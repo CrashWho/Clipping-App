@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use clipping_audio::AudioOut;
 use clipping_core::playback::{Clock, MIX_RATE, frames_before, us_to_frame};
-use clipping_core::project::{Item, Project, Source, TextStyle, TrackKind};
+use clipping_core::project::{Chroma, Item, Project, Source, TextStyle, TrackKind};
 use clipping_core::scene::{audio_items, mix_at, scene_at};
 use clipping_core::stretch::Stretch;
-use clipping_gfx::{Compositor, DrawLayer};
+use clipping_gfx::{Compositor, DrawKey, DrawLayer};
 use clipping_media::{AudioPick, Reader, Sample};
 
+use super::gif::GifPlayer;
 use super::grade::Luts;
 use super::text;
 
@@ -462,6 +463,7 @@ struct VSrc {
     last: i64,
     frame_us: i64,
     image_done: bool,
+    gif: Option<GifPlayer>,
     /// Stile del titolo già caricato (vedi `style_key`).
     text_key: Option<u64>,
     /// Aperto in anticipo e già posizionato qui (tempo nel file).
@@ -477,6 +479,7 @@ impl VSrc {
             last: i64::MIN,
             frame_us,
             image_done: false,
+            gif: None,
             text_key: None,
             primed_at: None,
             ahead: None,
@@ -662,6 +665,15 @@ pub(super) fn style_key(style: &TextStyle, width: u32) -> u64 {
     h.finish()
 }
 
+/// Sfondo da togliere, per il compositor.
+pub(super) fn draw_key(c: Option<Chroma>) -> Option<DrawKey> {
+    c.map(|c| DrawKey {
+        color: c.color.map(|v| f32::from(v) / 255.0),
+        amount: c.amount,
+        soft: c.soft,
+    })
+}
+
 /// Carica un frame nel compositor e ne ricorda la misura.
 fn upload(
     comp: &mut Option<Compositor>,
@@ -828,6 +840,34 @@ fn worker(
                 .entry(it.id)
                 .or_insert_with(|| VSrc::new(project.frame_us()));
             match &it.source {
+                Source::Image { path, gif_us, .. } if *gif_us > 0 => {
+                    let reload = src.last == i64::MIN;
+                    src.last = want;
+                    if src.gif.is_none() {
+                        // Un file che non si apre non si riprova a ogni giro.
+                        if !reload {
+                            continue;
+                        }
+                        match GifPlayer::open(path) {
+                            Ok(g) => src.gif = Some(g),
+                            Err(e) => {
+                                lock().error = Some(format!("{}: {e}", path.display()));
+                                continue;
+                            }
+                        }
+                    }
+                    let g = src.gif.as_mut().expect("GIF aperta");
+                    match g.go(want) {
+                        Ok(changed) if changed || reload => {
+                            let i = g.image();
+                            upload(&mut comp, &mut tex, it.id, i.width(), i.height(), i);
+                            redraw = true;
+                            worked = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => lock().error = Some(format!("{}: {e}", path.display())),
+                    }
+                }
                 Source::Image { path, .. } => {
                     if !src.image_done || dirty {
                         src.image_done = true;
@@ -955,6 +995,7 @@ fn worker(
                         rotation_deg: l.rotation,
                         opacity: l.opacity,
                         grade: luts.draw_grade(&l.grade, c),
+                        key: draw_key(l.chroma),
                         wipe: l.wipe(),
                     })
                 })

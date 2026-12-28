@@ -9,6 +9,8 @@ cbuffer Layer : register(b0)
     float4 grade1;  // temperatura, tinta, intensità LUT, correzione attiva
     float4 lut_min; // dominio min della LUT, lato
     float4 lut_max; // dominio max della LUT, avanzamento tendina (−1 = nessuna)
+    float4 key0;    // colore di sfondo da togliere, soglia (−1 = nessuno)
+    float4 key1;    // larghezza del bordo sfumato
 };
 
 Texture2D tex : register(t0);
@@ -80,9 +82,41 @@ float4 layer_color(float2 uv)
     return sum / (n * n);
 }
 
+// Luminanza e crominanza (Rec. 601).
+float3 to_ycc(float3 c)
+{
+    return float3(dot(c, float3(0.299, 0.587, 0.114)),
+                  dot(c, float3(-0.168736, -0.331264, 0.5)),
+                  dot(c, float3(0.5, -0.418688, -0.081312)));
+}
+
+// Toglie lo sfondo: conta la distanza di tinta dal colore scelto, così ombre
+// e pieghe del telo spariscono; la luminosità conta solo se quel colore è
+// un grigio. Ai bordi si toglie anche il riflesso del telo.
+float4 cut_key(float4 c)
+{
+    float3 k = to_ycc(key0.rgb);
+    float3 p = to_ycc(c.rgb);
+    float tint = length(k.yz);
+    float gray = 1.0 - smoothstep(0.05, 0.15, tint);
+    float d = length((p - k) * float3(gray, 1.0, 1.0));
+    c.a *= smoothstep(key0.w, key0.w + key1.x, d);
+    float2 dir = k.yz / max(tint, 1e-4);
+    float edge = 1.0 - smoothstep(key0.w, key0.w + key1.x + 0.15, d);
+    p.yz -= dir * max(dot(p.yz, dir), 0.0) * edge * (1.0 - gray);
+    c.rgb = saturate(float3(p.x + 1.402 * p.z,
+                            p.x - 0.344136 * p.y - 0.714136 * p.z,
+                            p.x + 1.772 * p.y));
+    return c;
+}
+
 float4 ps_main(VOut i) : SV_Target
 {
     float4 c = layer_color(i.uv);
+    if (key0.w >= 0.0)
+    {
+        c = cut_key(c);
+    }
     if (grade1.w > 0.0)
     {
         c.rgb = grade(c.rgb, i.uv);

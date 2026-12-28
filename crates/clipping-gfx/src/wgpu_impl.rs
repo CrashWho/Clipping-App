@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::{DrawLayer, MAX_LUTS};
+use crate::{DrawKey, DrawLayer, MAX_LUTS};
 
 const SHADER: &str = include_str!("shaders.wgsl");
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -21,6 +21,8 @@ struct LayerCb {
     grade1: [f32; 4],
     lut_min: [f32; 4],
     lut_max: [f32; 4],
+    key0: [f32; 4],
+    key1: [f32; 4],
 }
 
 impl LayerCb {
@@ -359,6 +361,7 @@ impl Compositor {
                 lut.used = clock;
                 Some(&*lut)
             });
+            let (key0, key1) = DrawKey::params(l.key);
             let cb = LayerCb {
                 rect: [l.x, l.y, s.w as f32 * l.scale, s.h as f32 * l.scale],
                 misc: [l.rotation_deg.to_radians(), l.opacity.min(1.0), cw, ch],
@@ -389,6 +392,8 @@ impl Compositor {
                     let m = lut.map_or([1.0; 3], |t| [t.max[0], t.max[1], t.max[2]]);
                     [m[0], m[1], m[2], l.wipe.map_or(-1.0, |w| w.clamp(0.0, 1.0))]
                 },
+                key0,
+                key1,
             };
             let off = i * UNIFORM_STRIDE as usize;
             data[off..off + size_of::<LayerCb>()].copy_from_slice(cb.bytes());
@@ -606,7 +611,7 @@ fn lut_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DrawGrade, DrawLayer};
+    use crate::{DrawGrade, DrawKey, DrawLayer};
 
     /// Lo shader WGSL è valido (naga, senza GPU).
     #[test]
@@ -640,6 +645,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             grade: DrawGrade::default(),
+            key: None,
             wipe: None,
         }])
         .unwrap();
@@ -673,6 +679,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             grade: DrawGrade::default(),
+            key: None,
             wipe: None,
         }])
         .unwrap();
@@ -681,5 +688,58 @@ mod tests {
         for px in out.chunks_exact(4) {
             assert!((i32::from(px[0]) - 64).abs() <= 3, "{px:?}");
         }
+    }
+
+    /// Il telo verde, anche in ombra, diventa trasparente; il soggetto no, e
+    /// un bordo misto non resta verde.
+    #[test]
+    fn green_screen_goes_transparent() {
+        let Ok(mut c) = Compositor::create((4, 1), (4, 1)) else {
+            eprintln!("niente GPU, test saltato");
+            return;
+        };
+        let blue_bg = [200u8, 0, 0, 255].repeat(4);
+        c.upload(1, 4, 1, &blue_bg).unwrap();
+        // Telo, telo in ombra, giallo, metà telo e metà bianco (BGRA).
+        let px = [
+            [64u8, 177, 0, 255],
+            [48, 140, 0, 255],
+            [50, 200, 255, 255],
+            [160, 216, 128, 255],
+        ];
+        c.upload(2, 4, 1, &px.concat()).unwrap();
+        let layer = |slot, key| DrawLayer {
+            slot,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            grade: DrawGrade::default(),
+            key,
+            wipe: None,
+        };
+        let key = DrawKey {
+            color: [0.0, 177.0 / 255.0, 64.0 / 255.0],
+            amount: 0.4,
+            soft: 0.12,
+        };
+        c.draw(&[layer(1, None), layer(2, Some(key))]).unwrap();
+        let mut out = Vec::new();
+        c.read_bgra(&mut out).unwrap();
+        let near = |i: usize, want: [i32; 3]| {
+            let p = &out[i * 4..i * 4 + 3];
+            assert!(
+                p.iter()
+                    .zip(want)
+                    .all(|(a, b)| (i32::from(*a) - b).abs() <= 4),
+                "{i}: {p:?}"
+            );
+        };
+        near(0, [200, 0, 0]);
+        near(1, [200, 0, 0]);
+        near(2, [50, 200, 255]);
+        let p = &out[12..15];
+        assert!(p[1] <= p[0].max(p[2]) + 12, "riflesso verde: {p:?}");
     }
 }

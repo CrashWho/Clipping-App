@@ -22,8 +22,9 @@ use clipping_gfx::create_device;
 use clipping_gfx::{Compositor, DrawLayer};
 use clipping_media::{AacEncoder, AudioPick, Mp4Writer, Reader, Sample, StreamInfo, VideoEncoder};
 
+use super::gif::GifPlayer;
 use super::grade::Luts;
-use super::preview::{ASrc, load_image};
+use super::preview::{ASrc, draw_key, load_image};
 use super::text;
 
 /// Campioni per canale per blocco audio (un frame AAC).
@@ -307,6 +308,7 @@ fn run(
     let total = p.duration_us().max(p.frame_us());
     let frames = (total * fps + 999_999) / 1_000_000;
     let mut dec: HashMap<u64, Dec> = HashMap::new();
+    let mut gifs: HashMap<u64, GifPlayer> = HashMap::new();
     let mut tex: HashMap<u64, (u32, u32)> = HashMap::new();
     let mut asrc: HashMap<u64, ASrc> = HashMap::new();
     let mut audio_done: u64 = 0;
@@ -320,6 +322,7 @@ fn run(
         // Sorgenti e texture solo per i livelli di questo frame (RAM).
         let on = |id: &u64| scene.layers.iter().any(|l| l.item_id == *id);
         dec.retain(|id, _| on(id));
+        gifs.retain(|id, _| on(id));
         if tex.keys().any(|id| !on(id)) {
             tex.retain(|id, _| on(id));
             comp.retain(|id| tex.contains_key(&id));
@@ -338,6 +341,21 @@ fn run(
                     if let Some((fw, fh, bgra)) = d.frame_at(l.src_us)? {
                         comp.upload(it.id, fw, fh, &bgra)?;
                         tex.insert(it.id, (fw, fh));
+                    }
+                }
+                LayerSrc::Gif(path) => {
+                    let (g, fresh) = match gifs.entry(it.id) {
+                        Entry::Occupied(e) => (e.into_mut(), false),
+                        Entry::Vacant(e) => {
+                            let g = GifPlayer::open(path)
+                                .with_context(|| format!("GIF {}", path.display()))?;
+                            (e.insert(g), true)
+                        }
+                    };
+                    if g.go(l.src_us)? || fresh {
+                        let i = g.image();
+                        comp.upload(it.id, i.width(), i.height(), i)?;
+                        tex.insert(it.id, i.dimensions());
                     }
                 }
                 LayerSrc::Image(path) => {
@@ -368,6 +386,7 @@ fn run(
                     rotation_deg: l.rotation,
                     opacity: l.opacity,
                     grade: luts.draw_grade(&l.grade, &mut comp),
+                    key: draw_key(l.chroma),
                     wipe: l.wipe(),
                 });
             }
@@ -457,6 +476,7 @@ mod tests {
     use std::process::Command;
 
     use clipping_core::montage::Piece;
+    use clipping_core::project::{Item, TrackKind};
 
     use super::*;
 
@@ -657,6 +677,69 @@ mod tests {
         assert!(near(&seen.flash, &[1, 5, 9, 13]), "{:?}", seen.flash);
         // La terza non ha audio.
         assert!(near(&seen.loud, &[1, 5, 13]), "{:?}", seen.loud);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Una GIF che ricomincia e un video col telo verde sopra la clip.
+    #[test]
+    #[ignore = "serve ffmpeg e un encoder"]
+    fn gif_loops_and_green_goes_away() {
+        let d = dir("meme");
+        let gif = d.join("g.gif");
+        super::super::gif::write_test_gif(&gif, &[([255, 0, 0], 50), ([0, 0, 255], 50)]);
+        let green = d.join("v.mp4");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=0x00b140:s=160x90:r=30:d=3,drawbox=x=60:y=25:w=40:h=40:c=white:t=fill")
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&green)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let base = clip(&d, "a.mp4", "320x180", 30, 1);
+        let mut p = Project::from_clip(&base, 320, 180, 30, 4 * S, 1);
+        let us = super::super::gif::loop_us(&gif);
+        let g = p.paste_image_on(&gif, 4, 4, us, 0, None);
+        let it = p.item_mut(g).unwrap();
+        (it.scale, it.x, it.y) = (10.0, 0.0, 0.0);
+        let info = super::super::memes::read_info(&green).unwrap();
+        assert!(info.green.is_some());
+        let t = p.pick_track(TrackKind::Video, 0, 3 * S, None);
+        let src = Source::Video {
+            path: green,
+            src_dur_us: 3 * S,
+            w: 160,
+            h: 90,
+            audio: false,
+        };
+        let v = p.add_item(t, Item::new(src, 0, 0, 3 * S)).unwrap();
+        p.dress_meme(v, info.green);
+        let out = d.join("out.mp4");
+        export(&p, &out);
+        let mut r = Reader::open_with(&out, None, true, AudioPick::None).unwrap();
+        let mut seen = Vec::new();
+        while let Some(s) = r.read().unwrap() {
+            if let Sample::Video { pts_us, bgra } = s {
+                let at = |x: usize, y: usize| {
+                    let i = (y * 320 + x) * 4;
+                    [bgra[i], bgra[i + 1], bgra[i + 2]].map(i32::from)
+                };
+                seen.push((pts_us, at(20, 20), at(160, 90), at(90, 60)));
+            }
+        }
+        let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 40);
+        let frame = |t: i64| *seen.iter().find(|s| s.0 >= t).unwrap();
+        for (t, color) in [
+            (200_000, [0, 0, 255]),
+            (700_000, [255, 0, 0]),
+            (2_200_000, [0, 0, 255]),
+        ] {
+            let (_, gif, face, cloth) = frame(t);
+            assert!(near(gif, color), "GIF a {t}: {gif:?}");
+            assert!(near(face, [255; 3]), "soggetto a {t}: {face:?}");
+            assert!(near(cloth, [0; 3]), "telo a {t}: {cloth:?}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -13,8 +13,8 @@ use clipping_core::keys::{Ease, Prop};
 use clipping_core::library::{Clip, clip_label, display_title};
 use clipping_core::playback::{PEAK_US, fmt_tc, vol_to_y, y_to_vol};
 use clipping_core::project::{
-    Align, Doc, Item, OpenError, Project, Source, TRANS_DEFAULT_US, TRANS_MAX_US, TRANS_MIN_US,
-    TextStyle, TrackKind, TransKind, Transition, fit_rect, project_path, snap,
+    Align, Chroma, Doc, Item, OpenError, Project, Source, TRANS_DEFAULT_US, TRANS_MAX_US,
+    TRANS_MIN_US, TextStyle, TrackKind, TransKind, Transition, fit_rect, project_path, snap,
 };
 use clipping_core::scene::{hit_at, rotation_toward};
 use clipping_core::timeline::{SPEED_SNAPS, speed_from_fraction, speed_label, speed_to_fraction};
@@ -30,12 +30,16 @@ use super::input::{InputEvent, TextInput};
 use super::player::primary_button;
 use super::projects::ProjRef;
 use super::shell::{Page, Root, tip};
-use super::widgets::{dropdown, fraction_at, segmented_with, slider};
+use super::widgets::{dropdown, fraction_at, segmented, segmented_with, slider};
 use super::{Ui, theme};
 use crate::editor::preview::{Preview, preview_width};
 use crate::ui_logic::{
     MediaKind, file_name, fit_zoom, media_kind, ruler_step_us, us_to_x, x_to_us,
 };
+
+mod memes;
+
+use memes::MemePanel;
 
 actions!(
     editor,
@@ -110,6 +114,9 @@ pub(super) enum Knob {
     OutlineWidth,
     /// Durata della transizione in entrata.
     TransDur,
+    /// Sfondo verde: quanto toglierne e quanto sfumare il bordo.
+    KeyAmount,
+    KeySoft,
 }
 
 impl Knob {
@@ -124,7 +131,7 @@ impl Knob {
             Knob::Exposure => (-2.0, 2.0),
             Knob::Contrast | Knob::Saturation => (0.0, 2.0),
             Knob::Temperature | Knob::Tint => (-1.0, 1.0),
-            Knob::Vignette | Knob::LutMix => (0.0, 1.0),
+            Knob::Vignette | Knob::LutMix | Knob::KeyAmount | Knob::KeySoft => (0.0, 1.0),
             Knob::TextSize => (12.0, 300.0),
             Knob::OutlineWidth => (1.0, 24.0),
             Knob::TransDur => (TRANS_MIN_US as f32 / 1e6, TRANS_MAX_US as f32 / 1e6),
@@ -151,6 +158,8 @@ impl Knob {
             Knob::TextSize => TextStyle::default().size,
             Knob::OutlineWidth => 4.0,
             Knob::TransDur => TRANS_DEFAULT_US as f32 / 1e6,
+            Knob::KeyAmount => Chroma::default().amount,
+            Knob::KeySoft => Chroma::default().soft,
         }
     }
 
@@ -229,6 +238,8 @@ impl Knob {
                 _ => 0.0,
             },
             Knob::TransDur => it.trans_in.map_or(0.0, |t| t.dur_us as f32 / 1e6),
+            Knob::KeyAmount => it.chroma.map_or(0.0, |c| c.amount),
+            Knob::KeySoft => it.chroma.map_or(0.0, |c| c.soft),
         }
     }
 
@@ -275,6 +286,15 @@ impl Knob {
             Knob::Tint => it.grade.tint = (v * 100.0).round() / 100.0,
             Knob::Vignette => it.grade.vignette = (v * 100.0).round() / 100.0,
             Knob::LutMix => it.grade.lut_mix = (v * 100.0).round() / 100.0,
+            Knob::KeyAmount | Knob::KeySoft => {
+                if let Some(c) = it.chroma.as_mut() {
+                    let v = (v * 100.0).round() / 100.0;
+                    match self {
+                        Knob::KeyAmount => c.amount = v,
+                        _ => c.soft = v,
+                    }
+                }
+            }
             Knob::TextSize => restyle(it, |s| s.size = v.round()),
             Knob::OutlineWidth => restyle(it, |s| {
                 if let Some(o) = s.outline.as_mut() {
@@ -292,7 +312,12 @@ impl Knob {
             Knob::FadeIn | Knob::FadeOut | Knob::TransDur => format!("{v:.1} s"),
             Knob::Rotation => format!("{v:.0}°"),
             Knob::Exposure => format!("{v:+.1} EV"),
-            Knob::Contrast | Knob::Saturation | Knob::Vignette | Knob::LutMix => {
+            Knob::Contrast
+            | Knob::Saturation
+            | Knob::Vignette
+            | Knob::LutMix
+            | Knob::KeyAmount
+            | Knob::KeySoft => {
                 format!("{:.0}%", v * 100.0)
             }
             Knob::Temperature | Knob::Tint => format!("{:+.0}", v * 100.0),
@@ -384,6 +409,10 @@ pub struct EditorView {
     names: HashMap<PathBuf, String>,
     /// Perché l'ultima velocità provata col cursore non va.
     speed_error: Option<String>,
+    /// Scheda Meme del pannello a sinistra.
+    memes: MemePanel,
+    /// Contagocce dello sfondo verde aperto su questo elemento.
+    picking: Option<u64>,
 }
 
 impl EditorView {
@@ -758,6 +787,8 @@ impl Root {
             fitted: false,
             names: HashMap::new(),
             speed_error: None,
+            memes: MemePanel::new(&cx.global::<Ui>().root.clone(), window, cx),
+            picking: None,
         };
         view.read_names(&cx.global::<Ui>().library.snapshot());
         self.editor = Some(view);
@@ -819,6 +850,7 @@ impl Root {
         if let Some((_, img)) = e.frame_img.take() {
             cx.drop_image(img, Some(window));
         }
+        e.memes.clear(cx);
         if self.page == Page::Editor {
             self.page = if e.is_montage() {
                 Page::Projects
@@ -834,6 +866,14 @@ impl Root {
         if self.page != Page::Editor {
             self.close_editor(window, cx);
             return false;
+        }
+        self.meme_tick(cx);
+        // Il contagocce vale per l'elemento scelto quando si è aperto.
+        if let Some(e) = &self.editor
+            && e.picking.is_some()
+            && (e.picking != e.selected || e.preview.is_playing())
+        {
+            self.ed_pick_cancel(cx);
         }
         let Some(e) = self.editor.as_mut() else {
             return false;
@@ -916,6 +956,7 @@ impl Root {
     fn ed_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
             e.read_names(&cx.global::<Ui>().library.snapshot());
+            e.picking = None;
             e.preview.set_project(&e.doc.project);
             e.changed_at = Some(Instant::now());
             if let Some(id) = e.selected
@@ -1194,6 +1235,10 @@ impl Root {
         if self.export_dialog_open() {
             return;
         }
+        if self.editor.as_ref().is_some_and(|e| e.picking.is_some()) {
+            self.ed_pick_cancel(cx);
+            return;
+        }
         self.close_editor(window, cx);
     }
 
@@ -1322,10 +1367,24 @@ impl Root {
             };
             let path = path.clone();
             let size = image::image_dimensions(&path).ok();
-            self.ed_edit(cx, move |p, _, _, pos| {
+            let gif_us = crate::editor::gif::loop_us(&path);
+            let meme = self.editor.as_ref().is_some_and(|e| e.memes.owns(&path));
+            let green = if meme { self.meme_green(&path) } else { None };
+            let mut added = None;
+            self.ed_edit(cx, |p, _, _, pos| {
                 let (at, prefer) = target.unwrap_or((pos, None));
-                add_media(p, &path, kind, meta.as_ref(), size, at, prefer)
+                let id = add_media(p, &path, kind, meta.as_ref(), size, gif_us, at, prefer)?;
+                if meme {
+                    p.dress_meme(id, green);
+                    added = Some(id);
+                }
+                Ok(())
             });
+            // Un meme si sistema subito: resta scelto.
+            if let (Some(id), Some(e)) = (added, self.editor.as_mut()) {
+                e.selected = Some(id);
+                e.also.clear();
+            }
         }
         if !skipped.is_empty() {
             self.show_error(format!("File non aggiunti: {}", skipped.join(", ")), cx);
@@ -1349,6 +1408,7 @@ impl Root {
             .item(id)
             .map_or(0, |it| it.rel(e.preview.position_us()));
         k.set_in(&mut e.doc.project, id, v, rel);
+        e.picking = None;
         e.preview.set_project(&e.doc.project);
         e.changed_at = Some(Instant::now());
         cx.notify();
@@ -1690,7 +1750,7 @@ impl Root {
             return;
         }
         let dir = clipping_core::project::media_dir(&e.clip_path);
-        let dest = match copy_into(src, &dir) {
+        let dest = match clipping_core::fsutil::copy_into(src, &dir) {
             Ok(d) => d,
             Err(err) => {
                 e.lut_error = Some(format!("copia della LUT: {err}"));
@@ -1816,6 +1876,10 @@ impl Root {
             return;
         };
         let (cxp, cyp) = ((f32::from(pos.x) - ox) / k, (f32::from(pos.y) - oy) / k);
+        if let Some(id) = e.picking {
+            self.ed_pick_at(id, cxp, cyp, cx);
+            return;
+        }
         let t = e.preview.position_us();
         // Maniglia di rotazione dell'elemento scelto.
         let on_handle = e.selected.and_then(|id| {
@@ -2168,18 +2232,23 @@ impl Root {
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
         };
-        let files: Vec<(PathBuf, &'static str)> = e
+        if e.memes.is_open() {
+            return self.ed_meme_panel(cx);
+        }
+        let files: Vec<(PathBuf, String)> = e
             .doc
             .project
             .media_files()
             .into_iter()
             .map(|p| {
                 let kind = match media_kind(&p) {
+                    Some(MediaKind::Image) if is_gif(&p) => "GIF",
                     Some(MediaKind::Image) => "immagine",
                     Some(MediaKind::Audio) => "audio",
                     _ => "video",
                 };
-                (p, kind)
+                let from = if e.memes.owns(&p) { ", dai meme" } else { "" };
+                (p, format!("{kind}{from}"))
             })
             .collect();
         let mut list = div().flex().flex_col().gap(px(6.));
@@ -2258,28 +2327,11 @@ impl Root {
                         div()
                             .text_size(px(11.))
                             .text_color(theme::dim())
-                            .child(if missing { "mancante" } else { kind }),
+                            .child(if missing { "mancante".into() } else { kind }),
                     ),
             );
         }
-        div()
-            .id("ed-media")
-            .w(px(200.))
-            .flex_none()
-            .h_full()
-            .p(px(12.))
-            .border_r_1()
-            .border_color(theme::line())
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::muted())
-                    .child("Media del progetto"),
-            )
+        left_panel(self.ed_left_tabs(false, cx))
             .child(
                 secondary("ed-text", "+ Testo")
                     .tooltip(tip("Titolo alla testina"))
@@ -2303,7 +2355,7 @@ impl Root {
                     .text_color(theme::dim())
                     .text_size(px(11.5))
                     .text_center()
-                    .child("Trascina qui video, immagini o audio per averli nei media; poi trascinali sulla timeline. Ctrl+V incolla un'immagine in timeline."),
+                    .child("Trascina qui video, immagini o audio. Restano solo in questo progetto. Ctrl+V incolla un'immagine in timeline."),
             )
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::hover()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -2320,6 +2372,7 @@ impl Root {
         let p = &e.doc.project;
         let pos = e.preview.position_us();
         let playing = e.preview.is_playing();
+        let picking = e.picking.is_some();
         let cell = e.stage.clone();
         let mut canvas_box = div().relative().bg(gpui::black()).overflow_hidden();
         let (bw, bh) = match stage_box(e) {
@@ -2463,6 +2516,7 @@ impl Root {
                             .size_full(),
                     )
                     .child(canvas_box)
+                    .when(picking, |d| d.cursor(CursorStyle::Crosshair))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -2496,6 +2550,9 @@ impl Root {
             .map(|t| e.doc.project.tracks[t].name.clone())
             .unwrap_or_default();
         let visual = !matches!(it.source, Source::Audio { .. });
+        // Lo sfondo si toglie a quello che sta sopra la clip.
+        let overlay = matches!(it.source, Source::Video { .. } | Source::Image { .. })
+            && (it.chroma.is_some() || e.doc.project.track_of(it.id).is_some_and(|t| t > 0));
         let has_audio = matches!(
             it.source,
             Source::Audio { .. } | Source::Video { audio: true, .. }
@@ -2614,83 +2671,22 @@ impl Root {
             if let Source::Text { style, .. } = &it.source {
                 col = col.child(self.ed_text_section(it.id, style, cx));
             }
+            if matches!(it.source, Source::Image { gif_us, .. } if gif_us > 0) {
+                col = col.child(self.ed_gif_section(&it, cx));
+            }
+            if overlay {
+                col = col.child(self.ed_green_section(&it, rel, cx));
+            }
             if let Some(cur) = trans {
                 col = col.child(self.ed_trans_section(cur, cx));
             }
         }
-        let Some(e) = self.editor.as_mut() else {
+        for k in knobs {
+            col = col.child(self.ed_knob(k, &it, rel, cx));
+        }
+        let Some(e) = self.editor.as_ref() else {
             return props_scroll(col);
         };
-        for k in knobs {
-            let cell = e.knobs.entry(knob_key(k)).or_default().clone();
-            let (lo, hi) = k.range();
-            let v = k.get_in(&e.doc.project, &it, rel);
-            let label = match k {
-                Knob::Scale => "Scala",
-                Knob::Rotation => "Rotazione",
-                Knob::Opacity => "Opacità",
-                Knob::Volume => "Volume",
-                Knob::FadeIn => "Dissolvenza in entrata",
-                Knob::FadeOut => "Dissolvenza in uscita",
-                Knob::TrackVolume => "Volume traccia",
-                Knob::Exposure => "Esposizione",
-                Knob::Contrast => "Contrasto",
-                Knob::Saturation => "Saturazione",
-                Knob::Temperature => "Temperatura",
-                Knob::Tint => "Tinta",
-                Knob::Vignette => "Vignettatura",
-                Knob::LutMix => "Intensità LUT",
-                Knob::TextSize => "Dimensione",
-                Knob::OutlineWidth => "Spessore contorno",
-                Knob::TransDur => "Durata",
-            };
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(11.5))
-                            .text_color(theme::muted())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .when_some(k.prop(), |d, pr| {
-                                        d.child(key_diamond(&it, pr, rel, key_tol, cx))
-                                    })
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::MONO)
-                                    .text_color(theme::bone())
-                                    .child(k.shown(v)),
-                            ),
-                    )
-                    .child(slider(
-                        ("knob", knob_key(k) as u64),
-                        (v - lo) / (hi - lo),
-                        cell,
-                        move |this: &mut Root, x, clicks, cx| {
-                            if clicks >= 2 {
-                                this.ed_reset_knob(k, cx);
-                                return;
-                            }
-                            if let Some(e) = this.editor.as_mut() {
-                                e.doc.checkpoint();
-                                e.drag = Some(Drag::Knob(k));
-                            }
-                            this.ed_set_knob(k, x, cx);
-                        },
-                        cx,
-                    )),
-            );
-        }
         if tab == PropsTab::Color {
             let lut_name = it.grade.lut.as_deref().map(file_name);
             col = col.child(
@@ -2756,6 +2752,83 @@ impl Root {
             );
         }
         props_scroll(col)
+    }
+
+    /// Un cursore delle Proprietà, col suo nome e il valore.
+    fn ed_knob(&mut self, k: Knob, it: &Item, rel: i64, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = self.editor.as_mut() else {
+            return div().into_any_element();
+        };
+        let key_tol = e.doc.project.frame_us() / 2;
+        let cell = e.knobs.entry(knob_key(k)).or_default().clone();
+        let (lo, hi) = k.range();
+        let v = k.get_in(&e.doc.project, it, rel);
+        let label = match k {
+            Knob::Scale => "Scala",
+            Knob::Rotation => "Rotazione",
+            Knob::Opacity => "Opacità",
+            Knob::Volume => "Volume",
+            Knob::FadeIn => "Dissolvenza in entrata",
+            Knob::FadeOut => "Dissolvenza in uscita",
+            Knob::TrackVolume => "Volume traccia",
+            Knob::Exposure => "Esposizione",
+            Knob::Contrast => "Contrasto",
+            Knob::Saturation => "Saturazione",
+            Knob::Temperature => "Temperatura",
+            Knob::Tint => "Tinta",
+            Knob::Vignette => "Vignettatura",
+            Knob::LutMix => "Intensità LUT",
+            Knob::TextSize => "Dimensione",
+            Knob::OutlineWidth => "Spessore contorno",
+            Knob::TransDur => "Durata",
+            Knob::KeyAmount => "Quanto verde togliere",
+            Knob::KeySoft => "Bordo morbido",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .text_color(theme::muted())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(k.prop(), |d, pr| {
+                                d.child(key_diamond(it, pr, rel, key_tol, cx))
+                            })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_color(theme::bone())
+                            .child(k.shown(v)),
+                    ),
+            )
+            .child(slider(
+                ("knob", knob_key(k) as u64),
+                (v - lo) / (hi - lo),
+                cell,
+                move |this: &mut Root, x, clicks, cx| {
+                    if clicks >= 2 {
+                        this.ed_reset_knob(k, cx);
+                        return;
+                    }
+                    if let Some(e) = this.editor.as_mut() {
+                        e.doc.checkpoint();
+                        e.drag = Some(Drag::Knob(k));
+                    }
+                    this.ed_set_knob(k, x, cx);
+                },
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn ed_timeline(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3304,32 +3377,6 @@ impl Root {
 
 /// Angolo in alto a sinistra e scala (px schermo per px canvas) del canvas
 /// dentro l'area dell'anteprima.
-/// Copia `src` in `dir` col suo nome; se c'è già un file diverso con quel
-/// nome si aggiunge " (2)", " (3)"… Un file uguale si riusa.
-fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let data = std::fs::read(src)?;
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = src.extension().unwrap_or_default().to_string_lossy();
-    for n in 1..1000 {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let dest = dir.join(name);
-        match std::fs::read(&dest) {
-            Ok(old) if old == data => return Ok(dest),
-            Ok(_) => continue,
-            Err(_) => {
-                std::fs::write(&dest, &data)?;
-                return Ok(dest);
-            }
-        }
-    }
-    Err(std::io::Error::other("troppe copie"))
-}
-
 /// Diametro della maniglia di rotazione (px).
 const ROT_HANDLE: f32 = 12.0;
 /// Distanza della maniglia dal bordo alto dell'elemento (px).
@@ -3438,20 +3485,21 @@ fn audio_meta(path: &Path) -> Option<clipping_core::index::ClipMeta> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_media(
     p: &mut Project,
     path: &Path,
     kind: MediaKind,
     meta: Option<&clipping_core::index::ClipMeta>,
     image_size: Option<(u32, u32)>,
+    gif_us: i64,
     at: i64,
     prefer: Option<usize>,
-) -> Result<(), &'static str> {
+) -> Result<u64, &'static str> {
     match kind {
         MediaKind::Image => {
             let (w, h) = image_size.ok_or("immagine non leggibile")?;
-            p.paste_image_on(path, w, h, at, prefer);
-            Ok(())
+            Ok(p.paste_image_on(path, w, h, gif_us, at, prefer))
         }
         MediaKind::Video => {
             let m = meta.ok_or("video non leggibile")?;
@@ -3471,7 +3519,7 @@ fn add_media(
             );
             // Adattato al canvas; per un PiP si rimpicciolisce dalle proprietà.
             (it.scale, it.x, it.y) = fit_rect(m.width, m.height, p.width, p.height);
-            p.add_item(t, it).map(|_| ())
+            p.add_item(t, it)
         }
         MediaKind::Audio => {
             let m = meta.ok_or("audio non leggibile")?;
@@ -3487,9 +3535,30 @@ fn add_media(
                 0,
                 dur,
             );
-            p.add_item(t, it).map(|_| ())
+            p.add_item(t, it)
         }
     }
+}
+
+/// Colonna a sinistra, con le schede Media e Meme in cima.
+fn left_panel(tabs: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("ed-media")
+        .w(px(256.))
+        .flex_none()
+        .h_full()
+        .p(px(12.))
+        .border_r_1()
+        .border_color(theme::line())
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(tabs)
+}
+
+fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
 /// Valore in sola lettura nel pannello proprietà.

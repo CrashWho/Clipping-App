@@ -482,7 +482,7 @@ pub fn media_kind(path: &std::path::Path) -> Option<MediaKind> {
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
     match ext.as_str() {
         "mp4" | "mkv" | "mov" | "webm" | "avi" => Some(MediaKind::Video),
-        "png" | "jpg" | "jpeg" => Some(MediaKind::Image),
+        "png" | "jpg" | "jpeg" | "gif" => Some(MediaKind::Image),
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" => Some(MediaKind::Audio),
         _ => None,
     }
@@ -607,6 +607,7 @@ mod tests {
         assert_eq!(media_kind(Path::new("a.mkv")), Some(MediaKind::Video));
         assert_eq!(media_kind(Path::new("a.png")), Some(MediaKind::Image));
         assert_eq!(media_kind(Path::new("a.jpeg")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("a.gif")), Some(MediaKind::Image));
         assert_eq!(media_kind(Path::new("a.mp3")), Some(MediaKind::Audio));
         assert_eq!(media_kind(Path::new("a.wav")), Some(MediaKind::Audio));
         assert_eq!(media_kind(Path::new("a.txt")), None);

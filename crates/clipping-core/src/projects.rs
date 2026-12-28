@@ -260,6 +260,7 @@ mod tests {
                 path: d.join("manca.png"),
                 w: 10,
                 h: 10,
+                gif_us: 0,
             },
             2_500_000,
             0,

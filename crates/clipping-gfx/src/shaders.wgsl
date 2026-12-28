@@ -10,6 +10,8 @@ struct Layer {
     grade1: vec4<f32>,  // temperatura, tinta, intensità LUT, correzione attiva
     lut_min: vec4<f32>, // dominio min della LUT, lato
     lut_max: vec4<f32>, // dominio max della LUT, avanzamento tendina (−1 = nessuna)
+    key0: vec4<f32>,    // colore di sfondo da togliere, soglia (−1 = nessuno)
+    key1: vec4<f32>,    // larghezza del bordo sfumato
 };
 
 @group(0) @binding(0) var<uniform> layer: Layer;
@@ -74,9 +76,42 @@ fn layer_color(uv: vec2<f32>) -> vec4<f32> {
     return sum / f32(n * n);
 }
 
+// Luminanza e crominanza (Rec. 601).
+fn to_ycc(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(c, vec3<f32>(0.299, 0.587, 0.114)),
+        dot(c, vec3<f32>(-0.168736, -0.331264, 0.5)),
+        dot(c, vec3<f32>(0.5, -0.418688, -0.081312)),
+    );
+}
+
+// Toglie lo sfondo: conta la distanza di tinta dal colore scelto, così ombre
+// e pieghe del telo spariscono; la luminosità conta solo se quel colore è
+// un grigio. Ai bordi si toglie anche il riflesso del telo.
+fn cut_key(c: vec4<f32>) -> vec4<f32> {
+    let k = to_ycc(layer.key0.rgb);
+    let p = to_ycc(c.rgb);
+    let tint = length(k.yz);
+    let gray = 1.0 - smoothstep(0.05, 0.15, tint);
+    let d = length((p - k) * vec3<f32>(gray, 1.0, 1.0));
+    let a = c.a * smoothstep(layer.key0.w, layer.key0.w + layer.key1.x, d);
+    let dir = k.yz / max(tint, 1e-4);
+    let edge = 1.0 - smoothstep(layer.key0.w, layer.key0.w + layer.key1.x + 0.15, d);
+    let ch = p.yz - dir * max(dot(p.yz, dir), 0.0) * edge * (1.0 - gray);
+    let rgb = vec3<f32>(
+        p.x + 1.402 * ch.y,
+        p.x - 0.344136 * ch.x - 0.714136 * ch.y,
+        p.x + 1.772 * ch.x,
+    );
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+}
+
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     var c = layer_color(i.uv);
+    if (layer.key0.w >= 0.0) {
+        c = cut_key(c);
+    }
     // La LUT si campiona sempre (uniformità del flusso), si usa solo se attiva.
     let graded = grade(c.rgb, i.uv);
     if (layer.grade1.w > 0.0) {

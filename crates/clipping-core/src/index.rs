@@ -492,6 +492,11 @@ impl Index {
     }
 }
 
+/// Cartelle accanto ai giochi che non contengono clip.
+fn not_clips(dir: &str) -> bool {
+    dir == crate::project::PROJECTS_DIR || dir == crate::memes::MEMES_DIR
+}
+
 /// Ogni `root/<Gioco>/*.mp4`: (percorso, gioco = nome della cartella).
 pub fn scan_files(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
@@ -503,8 +508,8 @@ pub fn scan_files(root: &Path) -> Vec<(PathBuf, String)> {
             continue;
         }
         let game = dir.file_name().to_string_lossy().into_owned();
-        // Progetti dell'editor, non clip.
-        if game == crate::project::PROJECTS_DIR {
+        // Progetti dell'editor e raccolta dei meme, non clip.
+        if not_clips(&game) {
             continue;
         }
         let Ok(files) = std::fs::read_dir(dir.path()) else {
@@ -534,9 +539,9 @@ pub fn dir_stamps(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> 
     let mut out = vec![(root.to_path_buf(), stamp(root))];
     if let Ok(dirs) = std::fs::read_dir(root) {
         for d in dirs.flatten() {
-            // I progetti dell'editor non sono clip (vedi `scan_files`).
+            // Progetti e meme non sono clip (vedi `scan_files`).
             if d.file_type().is_ok_and(|t| t.is_dir())
-                && d.file_name() != crate::project::PROJECTS_DIR
+                && !not_clips(&d.file_name().to_string_lossy())
             {
                 let p = d.path();
                 let t = stamp(&p);
