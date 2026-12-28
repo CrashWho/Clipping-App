@@ -2,8 +2,9 @@ name: promuovi a stabile
 
 # Rende stabile (latest.json, quello che ricevono tutti) l'ultima build del
 # canale Beta. Non ricompila niente: copia sul server manifest e firma Beta,
-# già firmati dalla CI, e aggiorna Clipping-Setup.exe (link fisso
-# all'installer). Si avvia a mano da Actions → "promuovi a stabile".
+# già firmati dalla CI, e segna la Release `build-<n>` come ultima. I link
+# fissi Clipping-Setup.exe e Clipping-x86_64.AppImage portano lì (rinvio nginx,
+# docs/aggiornamenti.md). Si avvia a mano da Actions → "promuovi a stabile".
 on:
   workflow_dispatch:
     inputs:
@@ -13,7 +14,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   promote:
@@ -31,6 +32,9 @@ jobs:
           USER_: ${{ secrets.UPDATE_SSH_USER }}
           DIR: ${{ secrets.UPDATE_SSH_DIR }}
           WANT: ${{ inputs.build }}
+          URL: ${{ vars.UPDATE_URL }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "::error::server non configurato"; exit 1; fi
@@ -40,7 +44,7 @@ jobs:
           opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes \
                 -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
           cd "$RUNNER_TEMP"
-          # Link fisso ($2) a un file già sul server ($1). Prima prova un hard
+          # Repo pacman: link fisso ($2) a un file già sul server ($1). Prima prova un hard
           # link lato server (niente trasferimento); se il server non lo
           # permette, scarica e ricarica come prima.
           fisso() {
@@ -72,8 +76,29 @@ jobs:
           if [ -n "$WANT" ] && [ "$WANT" != "$build" ]; then
             echo "::error::l'ultima Beta è la build $build, non la $WANT"; exit 1
           fi
-          # Lo zip deve esserci ancora sul server.
-          sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls $DIR/$zip" >/dev/null
+          tag="build-$build"
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name' || true)
+          if ! grep -qxF "$zip" <<< "$assets"; then
+            echo "::error::$zip non è nella Release $tag su GitHub: serve prima una Beta nuova"; exit 1
+          fi
+          lbuild=none
+          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json lbeta.json" >/dev/null 2>&1 \
+             && sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json.sig lbeta.json.sig" >/dev/null 2>&1; then
+            lbuild=$(grep -oE '"build":[0-9]+' lbeta.json | grep -oE '[0-9]+' || echo none)
+          fi
+          # Nomi fissi ($2) nella Release: il file di questa build ($1) o, se
+          # non c'è, quello stabile di adesso, così il link non si rompe.
+          asset_fisso() {
+            if grep -qxF "$1" <<< "$assets"; then
+              gh release download "$tag" -p "$1" -O "$2" --clobber
+            else
+              echo "::warning::la build $build non ha $1: $2 resta com'era"
+              curl -fsSL --retry 3 -o "$2" "${URL%/}/$2"
+            fi
+            gh release upload "$tag" "$2" --clobber
+          }
+          asset_fisso "Clipping-Setup-$build.exe" Clipping-Setup.exe
+          asset_fisso "Clipping-$build-x86_64.AppImage" Clipping-x86_64.AppImage
           chmod 644 beta.json beta.json.sig
           sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
           cd $DIR
@@ -84,19 +109,9 @@ jobs:
           rename latest.json.sig.tmp latest.json.sig
           rename latest.json.tmp latest.json
           EOF
-          # Link fisso all'installer della build stabile (SFTP non copia:
-          # si scarica e si ricarica col nome fisso).
-          setup="Clipping-Setup-$build.exe"
-          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls $DIR/$setup" >/dev/null 2>&1; then
-            fisso "$setup" Clipping-Setup.exe
-          else
-            echo "::warning::la build $build non ha l'installer: Clipping-Setup.exe resta com'era"
-          fi
+          gh release edit "$tag" --prerelease=false --latest
           # Linux: stessa build, se c'è (manifest `latest-linux-beta.json`).
-          # Link fisso all'AppImage stabile: Clipping-x86_64.AppImage.
-          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json lbeta.json" >/dev/null 2>&1 \
-             && sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json.sig lbeta.json.sig" >/dev/null 2>&1; then
-            lbuild=$(grep -oE '"build":[0-9]+' lbeta.json | grep -oE '[0-9]+' || true)
+          if [ "$lbuild" != none ]; then
             if [ "$lbuild" = "$build" ]; then
               chmod 644 lbeta.json lbeta.json.sig
               sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
@@ -108,10 +123,6 @@ jobs:
           rename latest-linux.json.sig.tmp latest-linux.json.sig
           rename latest-linux.json.tmp latest-linux.json
           EOF
-              app="Clipping-$build-x86_64.AppImage"
-              if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls $DIR/$app" >/dev/null 2>&1; then
-                fisso "$app" Clipping-x86_64.AppImage
-              fi
               # Repo pacman stabile ($DIR/arch, database clipping): link al
               # pacchetto Beta della stessa build e al suo database.
               if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/arch-beta/clipping-beta.db adb.tar.gz" >/dev/null 2>&1; then
@@ -141,5 +152,21 @@ jobs:
           else
             echo "::warning::nessuna build Linux sul server"
           fi
+          # File grossi rimasti sul server da prima delle Release: nginx li
+          # darebbe al posto di quelli su GitHub. Quelli Linux solo se anche la
+          # stabile Linux è ormai su GitHub.
+          {
+            echo "cd $DIR"
+            echo "-rm clipping-win64-*.zip"
+            echo "-rm Clipping-Setup*.exe"
+            if [ "$lbuild" = "$build" ]; then
+              echo "-rm clipping-linux64-*.zip"
+              echo "-rm Clipping-*x86_64.AppImage*"
+            fi
+          } | sftp "${opts[@]}" -b - "$USER_@$HOST" >/dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/id"
+          for f in "$zip" Clipping-Setup.exe Clipping-x86_64.AppImage; do
+            curl -fsSIL --retry 3 -o /dev/null "${URL%/}/$f" \
+              || { echo "::error::${URL%/}/$f non risponde: controllare il rinvio nginx (docs/aggiornamenti.md)"; exit 1; }
+          done
           echo "### Build $build ora stabile" >> "$GITHUB_STEP_SUMMARY"

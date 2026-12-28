@@ -4,10 +4,12 @@
 
 1. La CI compila su Windows.
 2. Il job `publish` (Linux, separato dalla build) crea `latest.json`
-   (`build`, nome zip, SHA-256), lo firma con Ed25519 e carica via SFTP sul
-   server: prima lo zip, poi firma e manifest con rinomina atomica.
+   (`build`, nome zip, SHA-256) e lo firma con Ed25519. I file grossi vanno
+   nella Release `build-<n>` di questo repo; sul server, via SFTP, solo
+   manifest e firma, dopo aver controllato che lo zip arrivi davvero.
 3. L'app scarica `latest.json` + `latest.json.sig`, verifica la firma con la
-   chiave pubblica compilata dentro, poi lo zip col suo SHA-256. Firma
+   chiave pubblica compilata dentro, poi chiede lo zip al server, che
+   rinvia a GitHub, e ne controlla lo SHA-256. Firma
    sbagliata = aggiornamento rifiutato. Chi ruba l'accesso al server o le
    credenziali di caricamento non può spingere build: serve la chiave privata,
    che esiste solo nei segreti GitHub.
@@ -15,10 +17,34 @@
 Sul server, nella cartella servita:
 
 ```
-latest.json
-latest.json.sig
-clipping-win64-<n>.zip   (ultimi 3)
+latest.json              latest.json.sig              (stabile)
+latest-beta.json         latest-beta.json.sig         (Beta)
+latest-linux.json        latest-linux.json.sig
+latest-linux-beta.json   latest-linux-beta.json.sig
+arch/  arch-beta/        (repo pacman, solo con ARCH_GPG_KEY)
 ```
+
+## Rinvio a GitHub (nginx)
+
+Le app chiedono tutto a `UPDATE_URL`: chi non trova un file sul server va
+mandato alla Release. Nel blocco `server` di `update.vanillacraft.it`, `location /`
+diventa così (se ce n'è già una, va sostituita) e si aggiunge `@github`:
+
+```nginx
+    location / {
+        autoindex off;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri @github;
+    }
+    location @github {
+        rewrite "^/((?:clipping-(?:win64|linux64)|Clipping(?:-Setup)?)-([0-9]+)[A-Za-z0-9._-]*)$" https://github.com/CrashWho/Clipping-App/releases/download/build-$2/$1 redirect;
+        rewrite "^/(Clipping-Setup\.exe|Clipping-x86_64\.AppImage)$" https://github.com/CrashWho/Clipping-App/releases/latest/download/$1 redirect;
+        return 404;
+    }
+```
+
+Poi `nginx -t && systemctl reload nginx`. I file presenti sul server vincono
+sul rinvio. Senza questa parte la CI si ferma prima di pubblicare il manifest.
 
 ## Impostazioni GitHub (Settings → Secrets and variables → Actions)
 
@@ -60,11 +86,15 @@ openssl pkey -in clipping-update.pem -pubout -outform DER | tail -c 32 | od -An 
   ricevono solo le app con "Build di prova (Beta)" attivo nelle impostazioni.
 - Il canale **stabile** (`latest.json`), quello di tutti, cambia solo a mano:
   GitHub → Actions → **promuovi a stabile** → *Run workflow*. Copia l'ultima
-  Beta nello stabile (circa 30 s, nessuna ricompilazione). Nel campo si può
+  Beta nello stabile (circa 30 s, nessuna ricompilazione) e segna la sua
+  Release come ultima (le Beta sono "pre-release"). Nel campo si può
   scrivere il numero di build atteso: se l'ultima Beta è un'altra, si ferma.
 - Ogni build ha anche l'installer `Clipping-Setup-<build>.exe`. La promozione lo copia
-  in `Clipping-Setup.exe`: link fisso da dare, sempre l'ultima stabile.
-- Sul server restano gli ultimi 3 zip e installer, più quelli della build stabile.
+  in `Clipping-Setup.exe` nella Release: `https://update.vanillacraft.it/Clipping-Setup.exe`
+  è il link fisso da dare, sempre l'ultima stabile.
+- Il repo è pubblico: chi lo trova può scaricare anche le Beta.
+- Le Release vecchie restano. Non cancellare quelle della Beta e della stabile
+  attuali: le app scaricano da lì.
 - La CI parte solo a mano. Numero di build = numero della run + `BUILD_BASE`
   (in `ci.yml`): non abbassarlo, le app rifiutano numeri più bassi del loro.
 
