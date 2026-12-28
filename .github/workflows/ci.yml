@@ -56,6 +56,10 @@ jobs:
       CLIPPING_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
       # Solo per un cambio di chiave: la build accetta anche questa.
       CLIPPING_UPDATE_KEY_NEXT: ${{ vars.UPDATE_NEXT_PUBLIC_KEY }}
+      # App registrata su Openverse (ricerca di suoni e immagini). Vuoti =
+      # poche ricerche al giorno.
+      CLIPPING_OPENVERSE_ID: ${{ secrets.OPENVERSE_ID }}
+      CLIPPING_OPENVERSE_SECRET: ${{ secrets.OPENVERSE_SECRET }}
     steps:
       - name: Numero di build
         shell: bash
@@ -187,6 +191,10 @@ jobs:
       CLIPPING_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
       # Solo per un cambio di chiave: la build accetta anche questa.
       CLIPPING_UPDATE_KEY_NEXT: ${{ vars.UPDATE_NEXT_PUBLIC_KEY }}
+      # App registrata su Openverse (ricerca di suoni e immagini). Vuoti =
+      # poche ricerche al giorno.
+      CLIPPING_OPENVERSE_ID: ${{ secrets.OPENVERSE_ID }}
+      CLIPPING_OPENVERSE_SECRET: ${{ secrets.OPENVERSE_SECRET }}
     steps:
       - name: Numero di build
         shell: bash

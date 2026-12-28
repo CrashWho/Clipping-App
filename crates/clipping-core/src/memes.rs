@@ -37,6 +37,17 @@ pub fn title(path: &Path) -> String {
         .into_owned()
 }
 
+/// Nome di file per un titolo preso da internet.
+pub fn file_name(title: &str, ext: &str) -> String {
+    let short: String = title.chars().take(60).collect();
+    // Una lettera davanti: `sanitize_dir` ha un nome suo per i titoli vuoti.
+    let safe = crate::naming::sanitize_dir(&format!("x{short}"));
+    let safe = safe[1..].trim();
+    let safe = if safe.is_empty() { "Senza nome" } else { safe };
+    // Di nuovo, senza la lettera: "CON" su Windows non è un nome valido.
+    format!("{}.{ext}", crate::naming::sanitize_dir(safe))
+}
+
 /// Copia `src` nella raccolta (vedi [`crate::fsutil::copy_into`]).
 pub fn add(src: &Path, dir: &Path) -> io::Result<PathBuf> {
     if src.parent() == Some(dir) {
@@ -100,6 +111,18 @@ mod tests {
         assert_eq!(list(&memes, gifs).unwrap().len(), 2);
         assert_eq!(title(&first), "gatto");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn names_files_from_titles() {
+        assert_eq!(
+            file_name("Boom: \"grande\" / 2", "mp3"),
+            "Boom grande 2.mp3"
+        );
+        assert_eq!(file_name("???", "png"), "Senza nome.png");
+        assert_eq!(file_name("con", "png"), "con_.png");
+        assert_eq!(file_name("..", "png"), "Senza nome.png");
+        assert_eq!(file_name(&"è".repeat(200), "gif").chars().count(), 64);
     }
 
     /// Immagine 20×10 dal colore di ogni punto (RGB).

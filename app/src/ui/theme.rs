@@ -200,6 +200,7 @@ const FILES: &[(&str, &[u8])] = icons!(
     "tri",
     "more",
     "eye",
+    "ext",
     "back",
     "vol",
     "mute",

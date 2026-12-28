@@ -38,6 +38,7 @@ use crate::ui_logic::{
 };
 
 mod memes;
+mod online;
 
 use memes::MemePanel;
 
@@ -3617,7 +3618,10 @@ fn ghost(id: &'static str, icon: &str, label: Option<&'static str>) -> gpui::Sta
 }
 
 /// Tasto secondario: pillola piena.
-pub(super) fn secondary(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(super) fn secondary(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(32.))

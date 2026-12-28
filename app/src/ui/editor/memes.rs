@@ -9,6 +9,7 @@ use clipping_core::memes;
 use clipping_core::project::Chroma;
 
 use super::super::widgets::segmented_small;
+use super::online::Online;
 use super::*;
 use crate::editor::memes::{Listen, read_info, read_moving};
 
@@ -18,7 +19,7 @@ const CAP: usize = 60;
 const HOVER_WAIT: Duration = Duration::from_millis(120);
 /// Ogni quanto si guarda se la cartella è cambiata.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-const THUMB_H: f32 = 60.0;
+pub(super) const THUMB_H: f32 = 60.0;
 const NOT_READABLE: &str = "Non riesco a leggere questo file";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -47,7 +48,7 @@ struct Moving {
 pub(super) struct MemePanel {
     /// Scheda aperta (se no, i media del progetto).
     open: bool,
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// `None` = cartella non ancora letta.
     files: Option<Vec<PathBuf>>,
     stamp: Option<SystemTime>,
@@ -57,7 +58,7 @@ pub(super) struct MemePanel {
     _search_sub: gpui::Subscription,
     thumbs: HashMap<PathBuf, Thumb>,
     /// File a schermo nell'ultimo disegno.
-    seen: Rc<RefCell<HashSet<PathBuf>>>,
+    pub(super) seen: Rc<RefCell<HashSet<PathBuf>>>,
     /// Lettura in corso (una alla volta).
     loading: bool,
     moving: Option<Moving>,
@@ -67,6 +68,7 @@ pub(super) struct MemePanel {
     /// Immagini da togliere dalla GPU: serve la finestra, ce l'ha il giro
     /// dell'editor.
     trash: Vec<Arc<RenderImage>>,
+    pub(super) online: Online,
 }
 
 impl MemePanel {
@@ -103,6 +105,7 @@ impl MemePanel {
             listen: None,
             adding: false,
             trash: Vec::new(),
+            online: Online::new(window, cx),
         }
     }
 
@@ -150,11 +153,22 @@ impl MemePanel {
         self.stop_moving();
         self.forget(|_, _| false);
         self.listen = None;
+        self.online.clear();
+    }
+
+    /// Passa dalla raccolta alla ricerca online o torna indietro: quello che
+    /// si lascia non occupa più memoria.
+    pub(super) fn show_online(&mut self, on: bool) {
+        self.clear();
+        self.online.open = on;
+        if !on {
+            self.list();
+        }
     }
 
     /// Toglie dalla GPU le immagini lasciate andare.
     pub(super) fn sweep(&mut self, window: &mut Window, cx: &mut App) {
-        for img in self.trash.drain(..) {
+        for img in self.trash.drain(..).chain(self.online.take_trash()) {
             cx.drop_image(img, Some(window));
         }
     }
@@ -165,7 +179,7 @@ fn dir_stamp(dir: &Path) -> Option<SystemTime> {
 }
 
 /// "0:03", mai 0:00.
-fn length(us: i64) -> String {
+pub(super) fn length(us: i64) -> String {
     let s = ((us + 500_000) / 1_000_000).max(1);
     format!("{}:{:02}", s / 60, s % 60)
 }
@@ -173,6 +187,28 @@ fn length(us: i64) -> String {
 /// Il nome contiene il testo cercato, senza badare alle maiuscole.
 fn matches(name: &str, query: &str) -> bool {
     name.to_lowercase().contains(&query.trim().to_lowercase())
+}
+
+/// Campo di ricerca in cima al pannello.
+pub(super) fn search_box(input: Entity<TextInput>) -> impl IntoElement {
+    div()
+        .flex_none()
+        .h(px(34.))
+        .px(px(12.))
+        .rounded_full()
+        .bg(theme::surf())
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            svg()
+                .path(theme::icon("search"))
+                .size(px(15.))
+                .flex_none()
+                .text_color(theme::dim()),
+        )
+        .child(div().flex_1().min_w_0().child(input))
 }
 
 /// Segna `path` come visto quando l'elemento è davvero a schermo.
@@ -200,13 +236,16 @@ impl Root {
             &[(false, "Media".into()), (true, "Meme".into())],
             meme,
             |this, meme, cx| {
-                if let Some(e) = this.editor.as_mut() {
-                    e.memes.open = meme;
-                    if meme {
-                        e.memes.list();
-                    } else {
-                        e.memes.clear();
-                    }
+                let Some(e) = this.editor.as_mut() else {
+                    return;
+                };
+                e.memes.open = meme;
+                if !meme {
+                    e.memes.clear();
+                } else if e.memes.online.open {
+                    this.online_search(Duration::ZERO, cx);
+                } else {
+                    e.memes.list();
                 }
                 cx.notify();
             },
@@ -227,6 +266,12 @@ impl Root {
         if m.listen.as_ref().is_some_and(|(_, l)| l.finished()) {
             m.listen = None;
             cx.notify();
+        }
+        if m.online.open {
+            if m.online.tick() {
+                cx.notify();
+            }
+            return;
         }
         if m.looked.elapsed() >= LOOK_EVERY {
             m.looked = Instant::now();
@@ -410,7 +455,9 @@ impl Root {
                 if let Some(e) = r.editor.as_mut() {
                     let m = &mut e.memes;
                     m.adding = false;
-                    if m.open {
+                    if m.online.open {
+                        m.show_online(false);
+                    } else if m.open {
                         m.list();
                     }
                     // Quelli nuovi si devono vedere.
@@ -486,12 +533,15 @@ impl Root {
         };
         let m = &e.memes;
         m.seen.borrow_mut().clear();
+        let online = m.online.open;
         let body = match &m.files {
+            _ if online => self.online_body(&m.online, cx),
             Some(f) if f.is_empty() && !m.adding => self.meme_empty(cx),
             Some(f) => self.meme_list(m, f, cx),
             None => div().flex_1().into_any_element(),
         };
         left_panel(self.ed_left_tabs(true, cx))
+            .child(self.online_tabs(online, cx))
             .child(body)
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::hover()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -617,26 +667,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(34.))
-                    .px(px(12.))
-                    .rounded_full()
-                    .bg(theme::surf())
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        svg()
-                            .path(theme::icon("search"))
-                            .size(px(15.))
-                            .flex_none()
-                            .text_color(theme::dim()),
-                    )
-                    .child(div().flex_1().min_w_0().child(m.search.clone())),
-            )
+            .child(search_box(m.search.clone()))
             .child(segmented_small(
                 "ed-meme-show",
                 &[
