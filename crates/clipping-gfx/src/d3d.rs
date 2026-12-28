@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 
-use crate::{DrawLayer, MAX_LUTS};
+use crate::{DrawKey, DrawLayer, MAX_LUTS};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -59,6 +59,10 @@ struct LayerCb {
     lut_min: [f32; 4],
     /// Dominio max della LUT; `w` = avanzamento della tendina (−1 = nessuna).
     lut_max: [f32; 4],
+    /// Colore di sfondo da togliere e soglia (−1 = nessuno).
+    key0: [f32; 4],
+    /// Larghezza del bordo sfumato.
+    key1: [f32; 4],
 }
 
 struct Lut {
@@ -376,6 +380,7 @@ impl Compositor {
                     lut.used = self.lut_clock;
                     Some(&*lut)
                 });
+                let (key0, key1) = DrawKey::params(l.key);
                 let data = LayerCb {
                     rect: [l.x, l.y, s.w as f32 * l.scale, s.h as f32 * l.scale],
                     misc: [l.rotation_deg.to_radians(), l.opacity.min(1.0), cw, ch],
@@ -405,6 +410,8 @@ impl Compositor {
                         let m = lut.map_or([1.0; 3], |t| [t.max[0], t.max[1], t.max[2]]);
                         [m[0], m[1], m[2], l.wipe.map_or(-1.0, |w| w.clamp(0.0, 1.0))]
                     },
+                    key0,
+                    key1,
                 };
                 ctx.UpdateSubresource(&self.cb, 0, None, (&raw const data).cast(), 0, 0);
                 ctx.PSSetShaderResources(

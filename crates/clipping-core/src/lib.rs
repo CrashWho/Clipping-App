@@ -9,6 +9,7 @@ pub mod index;
 pub mod keys;
 pub mod library;
 pub mod media_math;
+pub mod memes;
 pub mod montage;
 pub mod naming;
 pub mod playback;

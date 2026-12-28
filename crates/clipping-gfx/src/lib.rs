@@ -32,9 +32,39 @@ pub struct DrawLayer {
     pub rotation_deg: f32,
     pub opacity: f32,
     pub grade: DrawGrade,
+    /// Colore di sfondo da rendere trasparente.
+    pub key: Option<DrawKey>,
     /// Tendina: avanzamento 0→1, il livello si scopre da sinistra a destra
     /// con un bordo morbido. `None` = livello intero.
     pub wipe: Option<f32>,
+}
+
+/// Sfondo da togliere (telo verde): `color` RGB 0…1, `amount` quanto
+/// togliere e `soft` quanto sfumare il bordo, 0…1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawKey {
+    pub color: [f32; 3],
+    pub amount: f32,
+    pub soft: f32,
+}
+
+impl DrawKey {
+    /// Parametri dello shader: colore e soglia (−1 = niente da togliere),
+    /// larghezza del bordo.
+    fn params(key: Option<DrawKey>) -> ([f32; 4], [f32; 4]) {
+        match key {
+            Some(k) => (
+                [
+                    k.color[0],
+                    k.color[1],
+                    k.color[2],
+                    k.amount.clamp(0.0, 1.0) * 0.5,
+                ],
+                [0.01 + k.soft.clamp(0.0, 1.0) * 0.3, 0.0, 0.0, 0.0],
+            ),
+            None => ([0.0, 0.0, 0.0, -1.0], [0.0; 4]),
+        }
+    }
 }
 
 /// Correzione colore di un livello, valori come `clipping_core::project::Grade`

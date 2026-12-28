@@ -964,6 +964,7 @@ dependencies = [
  "clipping-share",
  "cosmic-text",
  "futures",
+ "gif",
  "gpui",
  "image",
  "ksni",

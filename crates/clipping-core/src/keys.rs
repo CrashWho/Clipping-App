@@ -356,6 +356,7 @@ mod tests {
                 path: "a.png".into(),
                 w: 100,
                 h: 100,
+                gif_us: 0,
             },
             1_000_000,
             0,

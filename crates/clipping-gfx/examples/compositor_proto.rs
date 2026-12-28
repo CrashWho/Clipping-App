@@ -197,6 +197,7 @@ mod proto {
                         rotation_deg: 0.0,
                         opacity: 1.0,
                         grade: DrawGrade::default(),
+                        key: None,
                         wipe: None,
                     },
                     1 => DrawLayer {
@@ -207,6 +208,7 @@ mod proto {
                         rotation_deg: 0.0,
                         opacity: 1.0,
                         grade: DrawGrade::default(),
+                        key: None,
                         wipe: None,
                     },
                     _ => DrawLayer {
@@ -217,6 +219,7 @@ mod proto {
                         rotation_deg: sec * 20.0,
                         opacity: 0.7,
                         grade: DrawGrade::default(),
+                        key: None,
                         wipe: None,
                     },
                 });

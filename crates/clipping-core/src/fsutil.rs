@@ -1,6 +1,7 @@
 //! Utilità per i file.
 
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Scrive `data` in `path` passando da un file temporaneo accanto
@@ -29,6 +30,57 @@ pub fn tmp_of(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".tmp");
     PathBuf::from(s)
+}
+
+/// Copia `src` in `dir` col suo nome. Un file uguale già presente si riusa;
+/// con lo stesso nome ma diverso si aggiunge " (2)", " (3)"… Una copia
+/// interrotta non lascia un file a metà.
+pub fn copy_into(src: &Path, dir: &Path) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = src.extension().unwrap_or_default().to_string_lossy();
+    for n in 1..1000 {
+        let dest = dir.join(if n == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        });
+        if dest.exists() {
+            if dest.is_file() && same_content(src, &dest)? {
+                return Ok(dest);
+            }
+            continue;
+        }
+        let tmp = tmp_of(&dest);
+        let done = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, &dest));
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(dest);
+    }
+    Err(io::Error::other("troppe copie con lo stesso nome"))
+}
+
+/// Confronto a pezzi: un video non finisce tutto in memoria.
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (File::open(a)?, File::open(b)?);
+    let mut left = a.metadata()?.len();
+    if left != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (BufReader::new(a), BufReader::new(b));
+    let (mut x, mut y) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
+    while left > 0 {
+        let n = left.min(x.len() as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

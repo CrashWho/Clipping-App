@@ -12,11 +12,13 @@ use crate::project::{Item, Project, Source, TrackKind, TransKind};
 pub enum LayerSrc {
     Video(PathBuf),
     Image(PathBuf),
+    /// GIF animata: `src_us` è già il punto del giro.
+    Gif(PathBuf),
     /// Titolo (id dell'elemento testo).
     Text(u64),
 }
 
-pub use crate::project::Grade;
+pub use crate::project::{Chroma, Grade};
 
 /// Transizione in corso su un livello: `progress` 0→1 nella finestra,
 /// `incoming` per l'elemento che entra (B). Posizione, scala e opacità sono
@@ -43,6 +45,8 @@ pub struct Layer {
     pub rotation: f32,
     pub opacity: f32,
     pub grade: Grade,
+    /// Sfondo da togliere, se acceso.
+    pub chroma: Option<Chroma>,
     pub trans: Option<TransDraw>,
 }
 
@@ -66,6 +70,7 @@ pub struct Scene {
 fn layer_of(it: &Item, t: i64) -> Option<Layer> {
     let src = match &it.source {
         Source::Video { path, .. } => LayerSrc::Video(path.clone()),
+        Source::Image { path, gif_us, .. } if *gif_us > 0 => LayerSrc::Gif(path.clone()),
         Source::Image { path, .. } => LayerSrc::Image(path.clone()),
         Source::Text { .. } => LayerSrc::Text(it.id),
         Source::Audio { .. } => return None,
@@ -83,24 +88,27 @@ fn layer_of(it: &Item, t: i64) -> Option<Layer> {
     Some(Layer {
         item_id: it.id,
         src,
-        src_us: it.src_time(t),
+        src_us: it.gif_time(t).unwrap_or_else(|| it.src_time(t)),
         x: v(Prop::X),
         y: v(Prop::Y),
         scale: v(Prop::Scale),
         rotation: v(Prop::Rotation),
         opacity: v(Prop::Opacity) * it.fade_gain(inside),
         grade,
+        chroma: it.chroma.filter(|c| c.on),
         trans: None,
     })
 }
 
 /// Vero se il livello nasconde tutto quello che ha sotto: un video dritto,
-/// opaco e grande almeno quanto il canvas (un'immagine può essere trasparente).
+/// opaco, senza sfondo tolto e grande almeno quanto il canvas (un'immagine
+/// può essere trasparente).
 fn covers(l: &Layer, it: &Item, w: f32, h: f32) -> bool {
     // Mezzo pixel di tolleranza sugli arrotondamenti della scala.
     const E: f32 = 0.5;
     let (nw, nh) = it.source.size();
     matches!(l.src, LayerSrc::Video(_))
+        && l.chroma.is_none()
         && l.rotation == 0.0
         && l.opacity >= 0.999
         && l.x <= E
@@ -455,6 +463,43 @@ mod tests {
         assert_eq!((h.1, h.2), (96.0, -26.0));
         // Fuori da tutto.
         assert_eq!(hit_at(&p, 0, 5000.0, 5000.0), None);
+    }
+
+    #[test]
+    fn gif_loops_or_stops_on_last_frame() {
+        let mut p = Project::from_clip("a.mp4".as_ref(), 1920, 1080, 60, 10_000_000, 0);
+        let id = p.paste_image_on("g.gif".as_ref(), 100, 100, 1_200_000, 1_000_000, None);
+        assert_eq!(p.item(id).unwrap().dur_us, crate::project::IMAGE_US);
+        let at = |p: &Project, t| {
+            let l = scene_at(p, t).layers.remove(1);
+            assert_eq!(l.src, LayerSrc::Gif("g.gif".into()));
+            l.src_us
+        };
+        assert_eq!(at(&p, 1_000_000), 0);
+        assert_eq!(at(&p, 2_300_000), 100_000);
+        p.item_mut(id).unwrap().gif_once = true;
+        assert_eq!(at(&p, 2_300_000), 1_199_999);
+        // Diviso a metà giro, il secondo pezzo continua da lì.
+        p.item_mut(id).unwrap().gif_once = false;
+        p.split(id, 1_700_000).unwrap();
+        assert_eq!(at(&p, 1_800_000), 800_000);
+        // Una GIF lunga entra intera.
+        let id = p.paste_image_on("h.gif".as_ref(), 10, 10, 5_000_000, 6_000_000, None);
+        assert_eq!(p.item(id).unwrap().dur_us, 5_000_000);
+    }
+
+    #[test]
+    fn chroma_reaches_the_layer_only_when_on() {
+        let mut p = two_tracks();
+        let id = p.tracks[1].items[0].id;
+        assert_eq!(scene_at(&p, 1_500_000).layers[1].chroma, None);
+        let key = Chroma::default();
+        p.item_mut(id).unwrap().chroma = Some(key);
+        assert_eq!(scene_at(&p, 1_500_000).layers[1].chroma, Some(key));
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
+        p.item_mut(id).unwrap().chroma = Some(Chroma { on: false, ..key });
+        assert_eq!(scene_at(&p, 1_500_000).layers[1].chroma, None);
     }
 
     #[test]

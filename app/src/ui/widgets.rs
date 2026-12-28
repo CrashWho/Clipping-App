@@ -280,6 +280,31 @@ pub fn segmented_with<T: Copy + PartialEq + 'static>(
     pick: impl Fn(&mut Root, T, &mut Context<Root>) + Clone + 'static,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
+    segments(id, options, current, disabled, 14.0, pick, cx)
+}
+
+/// Come [`segmented`], più stretto: per i pannelli dell'editor.
+pub fn segmented_small<T: Copy + PartialEq + 'static>(
+    id: &str,
+    options: &[(T, SharedString)],
+    current: T,
+    pick: impl Fn(&mut Root, T, &mut Context<Root>) + Clone + 'static,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .child(segments(id, options, current, &[], 10.0, pick, cx))
+}
+
+fn segments<T: Copy + PartialEq + 'static>(
+    id: &str,
+    options: &[(T, SharedString)],
+    current: T,
+    disabled: &[T],
+    pad: f32,
+    pick: impl Fn(&mut Root, T, &mut Context<Root>) + Clone + 'static,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
     let mut seg = div()
         .flex()
         .gap(px(2.))
@@ -292,7 +317,7 @@ pub fn segmented_with<T: Copy + PartialEq + 'static>(
         let pick = pick.clone();
         let item = div()
             .id(SharedString::from(format!("{id}-{i}")))
-            .px(px(14.))
+            .px(px(pad))
             .py(px(6.))
             .rounded_full()
             .font_weight(FontWeight::MEDIUM);

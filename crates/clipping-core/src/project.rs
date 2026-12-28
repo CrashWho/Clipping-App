@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Versione del formato `.clipproj` (3: velocità degli elementi e montaggi).
-pub const VERSION: u32 = 3;
+/// Versione del formato `.clipproj` (3: velocità degli elementi e montaggi;
+/// 4: GIF animate e sfondo verde).
+pub const VERSION: u32 = 4;
 /// Passi di annulla tenuti in memoria.
 pub const MAX_UNDO: usize = 100;
 /// Durata di un'immagine incollata.
 pub const IMAGE_US: i64 = 3_000_000;
+/// Una GIF entra lunga quanto un suo giro, ma non oltre questa durata.
+const GIF_MAX_US: i64 = 15_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -33,6 +36,9 @@ pub enum Source {
         path: PathBuf,
         w: u32,
         h: u32,
+        /// Durata di un giro della GIF; 0 = immagine ferma.
+        #[serde(default)]
+        gif_us: i64,
     },
     /// Una traccia audio (`stream` conta solo gli stream audio del file).
     Audio {
@@ -42,11 +48,7 @@ pub enum Source {
     },
     /// Titolo: `w`×`h` è la misura del testo disegnato (la aggiorna l'editor
     /// quando cambia lo stile).
-    Text {
-        style: TextStyle,
-        w: u32,
-        h: u32,
-    },
+    Text { style: TextStyle, w: u32, h: u32 },
 }
 
 /// Allineamento delle righe di un titolo.
@@ -241,6 +243,31 @@ impl Grade {
     }
 }
 
+/// Sfondo da rendere trasparente (video e GIF col telo verde).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chroma {
+    /// Spento, lo sfondo si vede ma colore e regolazioni restano.
+    pub on: bool,
+    /// Colore da togliere (RGB).
+    pub color: [u8; 3],
+    /// Quanto togliere, 0…1.
+    pub amount: f32,
+    /// Bordo morbido, 0…1.
+    pub soft: f32,
+}
+
+impl Default for Chroma {
+    fn default() -> Chroma {
+        Chroma {
+            on: true,
+            color: [0, 177, 64],
+            amount: 0.4,
+            soft: 0.12,
+        }
+    }
+}
+
 /// Elemento sulla timeline. Posizione e scala in pixel del canvas: `x`,`y`
 /// è l'angolo in alto a sinistra, la dimensione è quella nativa per `scale`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +303,12 @@ pub struct Item {
     /// Con velocità diversa da 1 l'audio tace, invece di seguirla.
     #[serde(default)]
     pub speed_mute: bool,
+    /// Sfondo verde (v4); `None` = mai trovato né chiesto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<Chroma>,
+    /// La GIF fa un giro solo e resta sull'ultimo fotogramma (v4).
+    #[serde(default)]
+    pub gif_once: bool,
 }
 
 fn normal_speed() -> f32 {
@@ -303,6 +336,8 @@ impl Item {
             keys: Vec::new(),
             speed: 1.0,
             speed_mute: false,
+            chroma: None,
+            gif_once: false,
         }
     }
 
@@ -328,6 +363,22 @@ impl Item {
     /// Tempo nel file al tempo `t` della timeline.
     pub fn src_time(&self, t: i64) -> i64 {
         self.in_us + self.to_src(t - self.start_us)
+    }
+
+    /// Punto del giro della GIF al tempo `t` della timeline; `None` se
+    /// l'elemento non è una GIF animata.
+    pub fn gif_time(&self, t: i64) -> Option<i64> {
+        let Source::Image { gif_us, .. } = self.source else {
+            return None;
+        };
+        let at = self.src_time(t);
+        (gif_us > 0).then(|| {
+            if self.gif_once {
+                at.clamp(0, gif_us - 1)
+            } else {
+                at.rem_euclid(gif_us)
+            }
+        })
     }
 
     /// Entro `margin` dall'elemento (per aprire per tempo le sorgenti).
@@ -972,37 +1023,64 @@ impl Project {
     /// Immagine incollata: 3 s alla testina sulla traccia video libera più
     /// alta, centrata e ridotta a stare in metà canvas.
     pub fn paste_image(&mut self, path: &Path, w: u32, h: u32, at: i64) -> u64 {
-        self.paste_image_on(path, w, h, at, None)
+        self.paste_image_on(path, w, h, 0, at, None)
     }
 
-    /// Come `paste_image`, sulla traccia `prefer` se possibile.
+    /// Come `paste_image`, sulla traccia `prefer` se possibile. `gif_us` =
+    /// durata di un giro della GIF, 0 per un'immagine ferma.
     pub fn paste_image_on(
         &mut self,
         path: &Path,
         w: u32,
         h: u32,
+        gif_us: i64,
         at: i64,
         prefer: Option<usize>,
     ) -> u64 {
         let at = at.max(0);
-        let t = self.pick_track(TrackKind::Video, at, at + IMAGE_US, prefer);
-        let (cw, ch) = (self.width as f32, self.height as f32);
+        let dur = gif_us.clamp(IMAGE_US, GIF_MAX_US);
+        let t = self.pick_track(TrackKind::Video, at, at + dur, prefer);
         let (w, h) = (w.max(1), h.max(1));
-        let scale = (cw / 2.0 / w as f32).min(ch / 2.0 / h as f32).min(1.0);
         let mut it = Item::new(
             Source::Image {
                 path: path.to_path_buf(),
                 w,
                 h,
+                gif_us: gif_us.max(0),
             },
             at,
             0,
-            IMAGE_US,
+            dur,
         );
-        it.scale = scale;
-        it.x = (cw - w as f32 * scale) / 2.0;
-        it.y = (ch - h as f32 * scale) / 2.0;
+        (it.scale, it.x, it.y) = self.half_rect(w, h, 1.0);
         self.add_item(t, it).expect("traccia libera")
+    }
+
+    /// Scala (al più `max`) e posizione per stare al centro in metà canvas.
+    fn half_rect(&self, w: u32, h: u32, max: f32) -> (f32, f32, f32) {
+        let (cw, ch) = (self.width as f32, self.height as f32);
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+        let s = (cw / 2.0 / w).min(ch / 2.0 / h).min(max);
+        (s, (cw - w * s) / 2.0, (ch - h * s) / 2.0)
+    }
+
+    /// Un meme appena messo: al centro in metà canvas (le GIF piccole si
+    /// ingrandiscono) e, col telo verde, senza sfondo.
+    pub fn dress_meme(&mut self, id: u64, green: Option<[u8; 3]>) {
+        let Some((w, h)) = self.item(id).map(|it| it.source.size()) else {
+            return;
+        };
+        if w == 0 || h == 0 {
+            return;
+        }
+        let place = self.half_rect(w, h, f32::MAX);
+        if let Some(it) = self.item_mut(id) {
+            (it.scale, it.x, it.y) = place;
+            it.chroma = green.map(|color| Chroma {
+                color,
+                ..Default::default()
+            });
+        }
     }
 
     /// Titolo nuovo alla testina (`IMAGE_US`), sulla traccia video libera più
@@ -1261,6 +1339,7 @@ mod tests {
                 path: "x".into(),
                 w: 1,
                 h: 1,
+                gif_us: 0,
             },
             2 * S,
             5 * S,
@@ -1441,13 +1520,40 @@ mod tests {
     }
 
     #[test]
+    fn meme_goes_half_size_without_its_green() {
+        let mut p = clip();
+        let id = p.paste_image_on(Path::new("m.gif"), 1920, 1080, S, 0, None);
+        p.dress_meme(id, Some([1, 200, 3]));
+        let it = p.item(id).unwrap();
+        assert_eq!(it.scale, 0.5);
+        assert_eq!((it.x, it.y), (480.0, 270.0));
+        let c = it.chroma.unwrap();
+        assert!(c.on && c.color == [1, 200, 3]);
+        p.dress_meme(id, None);
+        assert_eq!(p.item(id).unwrap().chroma, None);
+        let small = p.paste_image_on(Path::new("s.gif"), 192, 108, S, 0, None);
+        p.dress_meme(small, None);
+        assert_eq!(p.item(small).unwrap().scale, 5.0);
+        // Un suono resta com'è.
+        let a = p
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap()
+            .items[0]
+            .clone();
+        p.dress_meme(a.id, None);
+        assert_eq!(p.item(a.id), Some(&a));
+    }
+
+    #[test]
     fn drop_on_chosen_track_or_fallback() {
         let mut p = clip();
         // V1 scelta ma occupata: va sopra.
-        let a = p.paste_image_on(Path::new("a.png"), 10, 10, S, Some(0));
+        let a = p.paste_image_on(Path::new("a.png"), 10, 10, 0, S, Some(0));
         assert_eq!(p.track_of(a), Some(1));
         // V1 scelta e libera (dopo la clip): l'utente l'ha voluta lì.
-        let b = p.paste_image_on(Path::new("b.png"), 10, 10, 11 * S, Some(0));
+        let b = p.paste_image_on(Path::new("b.png"), 10, 10, 0, 11 * S, Some(0));
         assert_eq!(p.track_of(b), Some(0));
         // Traccia audio per un'immagine: non va bene, si ripiega.
         let audio = p
@@ -1455,7 +1561,7 @@ mod tests {
             .iter()
             .position(|t| t.kind == TrackKind::Audio)
             .unwrap();
-        let c = p.paste_image_on(Path::new("c.png"), 10, 10, 20 * S, Some(audio));
+        let c = p.paste_image_on(Path::new("c.png"), 10, 10, 0, 20 * S, Some(audio));
         assert_eq!(p.tracks[p.track_of(c).unwrap()].kind, TrackKind::Video);
         // Audio: la prima traccia audio libera.
         assert_eq!(p.pick_track(TrackKind::Audio, 20 * S, 21 * S, None), audio);
