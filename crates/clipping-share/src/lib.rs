@@ -1,7 +1,9 @@
-//! Rete di Clipping: upload su Fireshare e aggiornamenti automatici.
+//! Rete di Clipping: upload su Fireshare, aggiornamenti automatici, ricerca di
+//! suoni e immagini liberi.
 
 pub mod fireshare;
 pub mod games;
+pub mod openverse;
 pub mod update;
 pub mod zsync;
 
