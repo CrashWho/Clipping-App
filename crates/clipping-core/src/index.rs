@@ -494,7 +494,10 @@ impl Index {
 
 /// Cartelle accanto ai giochi che non contengono clip.
 fn not_clips(dir: &str) -> bool {
-    dir == crate::project::PROJECTS_DIR || dir == crate::memes::MEMES_DIR
+    [crate::project::PROJECTS_DIR, crate::memes::MEMES_DIR]
+        .iter()
+        // Per Windows "meme" e "Meme" sono la stessa cartella.
+        .any(|d| *d == dir || (cfg!(windows) && d.eq_ignore_ascii_case(dir)))
 }
 
 /// Ogni `root/<Gioco>/*.mp4`: (percorso, gioco = nome della cartella).
@@ -1044,5 +1047,12 @@ mod tests {
         idx.upsert(&meta(&p).unwrap(), &p, "G").unwrap();
         drop(idx);
         assert_eq!(Index::open(&db).unwrap().list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn projects_and_memes_are_not_games() {
+        assert!(not_clips("Meme") && not_clips("Progetti"));
+        assert!(!not_clips("Meme Run") && !not_clips("Minecraft"));
+        assert_eq!(not_clips("meme"), cfg!(windows));
     }
 }

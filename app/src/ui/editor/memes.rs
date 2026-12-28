@@ -64,6 +64,9 @@ pub(super) struct MemePanel {
     listen: Option<(PathBuf, Listen)>,
     /// Copie nella raccolta in corso.
     adding: bool,
+    /// Immagini da togliere dalla GPU: serve la finestra, ce l'ha il giro
+    /// dell'editor.
+    trash: Vec<Arc<RenderImage>>,
 }
 
 impl MemePanel {
@@ -99,6 +102,7 @@ impl MemePanel {
             moving: None,
             listen: None,
             adding: false,
+            trash: Vec::new(),
         }
     }
 
@@ -112,7 +116,7 @@ impl MemePanel {
     }
 
     /// Rilegge la cartella.
-    fn list(&mut self, cx: &mut App) {
+    fn list(&mut self) {
         self.looked = Instant::now();
         self.stamp = dir_stamp(&self.dir);
         let files = memes::list(&self.dir, |p| media_kind(p).is_some()).unwrap_or_else(|e| {
@@ -121,32 +125,38 @@ impl MemePanel {
         });
         // I file spariti si dimenticano; quelli illeggibili si riprovano
         // (forse si stavano ancora copiando).
-        self.forget(|p, t| !t.failed && files.contains(p), cx);
+        self.forget(|p, t| !t.failed && files.contains(p));
         self.files = Some(files);
     }
 
     /// Tiene solo le miniature che passano `keep` e libera le altre.
-    fn forget(&mut self, keep: impl Fn(&PathBuf, &Thumb) -> bool, cx: &mut App) {
+    fn forget(&mut self, keep: impl Fn(&PathBuf, &Thumb) -> bool) {
+        let trash = &mut self.trash;
         self.thumbs.retain(|p, t| {
             let stay = keep(p, t);
-            if !stay && let Some(img) = t.image.take() {
-                cx.drop_image(img, None);
+            if !stay {
+                trash.extend(t.image.take());
             }
             stay
         });
     }
 
-    fn stop_moving(&mut self, cx: &mut App) {
-        if let Some(img) = self.moving.take().and_then(|m| m.image) {
-            cx.drop_image(img, None);
-        }
+    fn stop_moving(&mut self) {
+        self.trash.extend(self.moving.take().and_then(|m| m.image));
     }
 
-    /// Libera tutto (scheda o editor chiusi).
-    pub(super) fn clear(&mut self, cx: &mut App) {
-        self.stop_moving(cx);
-        self.forget(|_, _| false, cx);
+    /// Lascia andare tutto (scheda o editor chiusi).
+    pub(super) fn clear(&mut self) {
+        self.stop_moving();
+        self.forget(|_, _| false);
         self.listen = None;
+    }
+
+    /// Toglie dalla GPU le immagini lasciate andare.
+    pub(super) fn sweep(&mut self, window: &mut Window, cx: &mut App) {
+        for img in self.trash.drain(..) {
+            cx.drop_image(img, Some(window));
+        }
     }
 }
 
@@ -193,9 +203,9 @@ impl Root {
                 if let Some(e) = this.editor.as_mut() {
                     e.memes.open = meme;
                     if meme {
-                        e.memes.list(cx);
+                        e.memes.list();
                     } else {
-                        e.memes.clear(cx);
+                        e.memes.clear();
                     }
                 }
                 cx.notify();
@@ -221,13 +231,13 @@ impl Root {
         if m.looked.elapsed() >= LOOK_EVERY {
             m.looked = Instant::now();
             if dir_stamp(&m.dir) != m.stamp {
-                m.list(cx);
+                m.list();
                 cx.notify();
             }
         }
         if m.thumbs.len() > CAP {
             let seen = m.seen.clone();
-            m.forget(|p, _| seen.borrow().contains(p), cx);
+            m.forget(|p, _| seen.borrow().contains(p));
         }
         if m.loading {
             return;
@@ -241,6 +251,7 @@ impl Root {
             .cloned();
         let Some(path) = next else { return };
         m.loading = true;
+        let panel = m.seen.clone();
         cx.spawn(async move |this, cx| {
             let file = path.clone();
             let info = cx
@@ -248,7 +259,14 @@ impl Root {
                 .spawn(async move { read_info(&file) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                let Some(e) = r.editor.as_mut() else { return };
+                // Intanto l'editor può essere un altro.
+                let Some(e) = r
+                    .editor
+                    .as_mut()
+                    .filter(|e| Rc::ptr_eq(&e.memes.seen, &panel))
+                else {
+                    return;
+                };
                 e.memes.loading = false;
                 if !e.memes.open {
                     return;
@@ -271,7 +289,9 @@ impl Root {
                         }
                     }
                 };
-                e.memes.thumbs.insert(path, thumb);
+                if let Some(old) = e.memes.thumbs.insert(path, thumb) {
+                    e.memes.trash.extend(old.image);
+                }
                 cx.notify();
             });
         })
@@ -285,12 +305,12 @@ impl Root {
         };
         if !on {
             if m.moving.as_ref().is_some_and(|v| v.path == path) {
-                m.stop_moving(cx);
+                m.stop_moving();
                 cx.notify();
             }
             return;
         }
-        m.stop_moving(cx);
+        m.stop_moving();
         // Le immagini ferme (durata 0) non hanno niente da mostrare.
         if m.thumbs.get(path).is_none_or(|t| t.dur_us == 0) {
             return;
@@ -391,7 +411,7 @@ impl Root {
                     let m = &mut e.memes;
                     m.adding = false;
                     if m.open {
-                        m.list(cx);
+                        m.list();
                     }
                     // Quelli nuovi si devono vedere.
                     m.show = Show::All;
@@ -417,13 +437,47 @@ impl Root {
         }
     }
 
-    /// Telo verde del meme `path`, dalla miniatura se c'è già.
+    /// Telo verde del meme `path`, se la miniatura è già stata letta.
     pub(super) fn meme_green(&self, path: &Path) -> Option<[u8; 3]> {
-        let known = self.editor.as_ref()?.memes.thumbs.get(path);
-        match known {
-            Some(t) => t.green,
-            None => read_info(path).ok()?.green,
+        self.editor.as_ref()?.memes.thumbs.get(path)?.green
+    }
+
+    /// Meme messo prima che si leggesse la sua miniatura: il telo si cerca
+    /// adesso, senza bloccare la finestra, e si toglie appena trovato.
+    pub(super) fn meme_find_green(&mut self, id: u64, path: &Path, cx: &mut Context<Self>) {
+        let Some(m) = self.editor.as_ref().map(|e| &e.memes) else {
+            return;
+        };
+        if m.thumbs.contains_key(path) {
+            return;
         }
+        let (panel, path) = (m.seen.clone(), path.to_path_buf());
+        cx.spawn(async move |this, cx| {
+            let file = path.clone();
+            let info = cx
+                .background_executor()
+                .spawn(async move { read_info(&file) })
+                .await;
+            let Some(color) = info.ok().and_then(|i| i.green) else {
+                return;
+            };
+            let _ = this.update(cx, |r, cx| {
+                // Fa parte dell'aggiunta: nessun passo di annulla in più.
+                if let Some(e) = r.editor.as_mut()
+                    && Rc::ptr_eq(&e.memes.seen, &panel)
+                    && let Some(it) = e.doc.project.item_mut(id)
+                    && it.source.file() == Some(&path)
+                    && it.chroma.is_none()
+                {
+                    it.chroma = Some(Chroma {
+                        color,
+                        ..Default::default()
+                    });
+                    r.ed_changed(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn ed_meme_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -984,6 +1038,12 @@ impl Root {
         if let Some(it) = p.item_mut(id) {
             it.chroma = None;
             it.grade = Default::default();
+            it.opacity = 1.0;
+            (it.fade_in_us, it.fade_out_us) = (0, 0);
+            it.trans_in = None;
+            // Solo i keyframe che lo spostano: gli altri cambiano i colori.
+            it.keys
+                .retain(|k| matches!(k.prop, Prop::X | Prop::Y | Prop::Scale | Prop::Rotation));
         }
         e.preview.pause();
         e.preview.set_project(&p);

@@ -850,7 +850,8 @@ impl Root {
         if let Some((_, img)) = e.frame_img.take() {
             cx.drop_image(img, Some(window));
         }
-        e.memes.clear(cx);
+        e.memes.clear();
+        e.memes.sweep(window, cx);
         if self.page == Page::Editor {
             self.page = if e.is_montage() {
                 Page::Projects
@@ -868,6 +869,9 @@ impl Root {
             return false;
         }
         self.meme_tick(cx);
+        if let Some(e) = self.editor.as_mut() {
+            e.memes.sweep(window, cx);
+        }
         // Il contagocce vale per l'elemento scelto quando si è aperto.
         if let Some(e) = &self.editor
             && e.picking.is_some()
@@ -1384,6 +1388,7 @@ impl Root {
             if let (Some(id), Some(e)) = (added, self.editor.as_mut()) {
                 e.selected = Some(id);
                 e.also.clear();
+                self.meme_find_green(id, &path, cx);
             }
         }
         if !skipped.is_empty() {

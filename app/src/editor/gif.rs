@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, Frames, RgbaImage};
+use image::{AnimationDecoder, Frames, ImageDecoder, Limits, RgbaImage};
+
+/// Lato massimo di una GIF, anche per le texture della GPU.
+const MAX_SIDE: u32 = 8192;
 
 /// Durata di un fotogramma dal ritardo scritto nel file (centesimi). Sotto i
 /// 2 centesimi i browser usano 10, e le GIF sono fatte per quelli.
@@ -45,7 +48,14 @@ pub struct GifPlayer {
 
 impl GifPlayer {
     pub fn open(path: &Path) -> Result<GifPlayer> {
-        let mut frames = GifDecoder::new(BufReader::new(File::open(path)?))?.into_frames();
+        let mut dec = GifDecoder::new(BufReader::new(File::open(path)?))?;
+        // Di suo non ha limiti: una GIF rovinata che si dice enorme
+        // chiederebbe tutta la memoria.
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        dec.set_limits(limits)?;
+        let mut frames = dec.into_frames();
         let first = frames.next().context("GIF vuota")??;
         let to = frame_us(&first);
         Ok(GifPlayer {
@@ -141,6 +151,11 @@ mod tests {
         assert_eq!(color(&g), [0, 0, 255, 255]);
         write_test_gif(&p, &[([255, 0, 0], 20)]);
         assert_eq!(loop_us(&p), 0);
+        // Misure enormi nell'intestazione: errore, non memoria esaurita.
+        let mut huge = std::fs::read(&p).unwrap();
+        huge[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
+        std::fs::write(&p, huge).unwrap();
+        assert!(GifPlayer::open(&p).is_err());
         let _ = std::fs::remove_file(&p);
         assert_eq!(loop_us(&p), 0);
     }

@@ -359,7 +359,11 @@ pub fn sanitize_dir(name: &str) -> String {
         return DESKTOP.to_string();
     }
     let base = trimmed.split('.').next().unwrap_or("").trim_end();
-    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(base)) {
+    // Un gioco non registra nelle cartelle dei progetti e dei meme.
+    let ours = [crate::project::PROJECTS_DIR, crate::memes::MEMES_DIR];
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(base))
+        || ours.iter().any(|r| r.eq_ignore_ascii_case(trimmed))
+    {
         format!("{trimmed}_")
     } else {
         trimmed.to_string()
@@ -603,6 +607,9 @@ mod tests {
         assert_eq!(sanitize_dir("CON"), "CON_");
         assert_eq!(sanitize_dir("lpt1"), "lpt1_");
         assert_eq!(sanitize_dir("Console"), "Console");
+        assert_eq!(sanitize_dir("meme"), "meme_");
+        assert_eq!(sanitize_dir("Progetti"), "Progetti_");
+        assert_eq!(sanitize_dir("Meme Run"), "Meme Run");
     }
 
     #[test]
