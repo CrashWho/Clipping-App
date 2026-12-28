@@ -221,7 +221,6 @@ const FILES: &[(&str, &[u8])] = icons!(
     "star-on",
     "clock",
     "columns",
-    "grid",
 );
 
 const LOGO: &[u8] = include_bytes!("../../assets/logo-64.png");

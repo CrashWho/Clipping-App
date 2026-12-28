@@ -1,4 +1,4 @@
-//! Card di una clip: miniatura 16:9, durata, badge "Caricata", titolo e ora.
+//! Card di una clip: miniatura 16:9, durata, badge "Caricata", titolo e gioco.
 
 use std::path::Path;
 
@@ -6,24 +6,27 @@ use chrono::NaiveDateTime;
 use clipping_core::index::thumb_path;
 use clipping_core::library::{Clip, display_title, fmt_duration, fmt_when};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
     prelude::FluentBuilder, px, svg,
 };
 
 use super::favorites::{expiry_chip, star_button};
+use super::input::TextInput;
 use super::shell::{Root, badge};
-use super::{Ui, theme};
+use super::theme;
 use crate::shell_ops;
 use crate::ui_logic::{upload_fraction, upload_label};
 use crate::upload::UploadState;
 
-/// Sotto la miniatura: titolo e ora, più lo spazio fino alla riga dopo.
-const TEXT_H: f32 = 48.0;
+/// Padding interno della card: la miniatura è larga `width - 2 * PAD`.
+pub const PAD: f32 = 8.0;
+/// Altezza della parte sotto la miniatura (titolo e riga del gioco).
+pub const TEXT_H: f32 = 56.0;
 
-/// Altezza di una riga di card larghe `width`, spazio sotto compreso.
+/// Altezza totale di una card larga `width`.
 pub fn height(width: f32) -> f32 {
-    thumb_h(width) + TEXT_H
+    PAD * 2.0 + thumb_h(width - PAD * 2.0) + TEXT_H
 }
 
 pub fn thumb_h(width: f32) -> f32 {
@@ -56,28 +59,6 @@ pub fn thumb(clip: &Clip, thumbs: &Path, w: f32, h: f32, radius: f32) -> gpui::D
     } else {
         base.bg(theme::game_gradient(&clip.game))
     }
-}
-
-/// Una riga che finisce coi puntini. `truncate()` dentro una riga flessibile li
-/// perde: GPUI misura il testo una volta sola, quando non sa ancora il posto.
-pub fn one_line() -> gpui::Div {
-    div().overflow_hidden().line_clamp(1).text_ellipsis()
-}
-
-/// Durata nell'angolo in basso a destra della miniatura.
-pub fn duration_chip(clip: &Clip) -> gpui::Div {
-    div()
-        .absolute()
-        .right(px(6.))
-        .bottom(px(6.))
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .bg(gpui::rgba(0x000000aa))
-        .text_color(gpui::white())
-        .font_family(theme::MONO)
-        .text_size(px(11.))
-        .child(fmt_duration(clip.duration_ms))
 }
 
 /// Stato dell'upload sulla miniatura: etichetta in alto a sinistra e barra
@@ -115,29 +96,22 @@ pub fn progress(st: UploadState, w: f32) -> impl IntoElement {
         )
 }
 
-/// `timed`: sotto un titolo col giorno basta l'ora.
+#[allow(clippy::too_many_arguments)]
 pub fn card(
-    root: &Root,
     clip: &Clip,
     width: f32,
-    timed: bool,
-    highlighted: &[i64],
+    selected: bool,
+    editing: Option<Entity<TextInput>>,
     now: NaiveDateTime,
+    thumbs: &Path,
+    upload: Option<UploadState>,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let id = clip.id;
-    let selected = highlighted.contains(&id);
-    let ui = cx.global::<Ui>();
-    let upload = ui.uploads.states().get(&id).copied();
-    let editing = root
-        .rename
-        .as_ref()
-        .filter(|r| r.id == id)
-        .map(|r| r.input.clone());
     let path = clip.path.clone();
-    let tw = width;
+    let tw = width - PAD * 2.0;
     let group: SharedString = format!("card-{id}").into();
-    let th = thumb(clip, ui.library.thumbs_dir(), tw, thumb_h(tw), 12.0)
+    let th = thumb(clip, thumbs, tw, thumb_h(tw), 10.0)
         .when_some(upload, |d, st| d.child(progress(st, tw)))
         .when(clip.uploaded_url.is_some() && upload.is_none(), |d| {
             d.child(
@@ -165,7 +139,20 @@ pub fn card(
                     .child("Caricata"),
             )
         })
-        .child(duration_chip(clip))
+        .child(
+            div()
+                .absolute()
+                .right(px(8.))
+                .bottom(px(8.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .bg(gpui::rgba(0x000000aa))
+                .text_color(gpui::white())
+                .font_family(theme::MONO)
+                .text_size(px(11.))
+                .child(fmt_duration(clip.duration_ms)),
+        )
         .child(
             // Azioni rapide, visibili al passaggio del mouse; la stella
             // accesa si vede sempre.
@@ -207,73 +194,67 @@ pub fn card(
                 .child(star_button(clip, cx)),
         )
         .when(upload.is_none(), |d| d.children(expiry_chip(clip, now)));
-    let when = if timed {
-        clip.sort_time().format("%-H:%M").to_string()
-    } else {
-        fmt_when(clip.sort_time(), now)
-    };
     div()
         .id(("card", id as u64))
         .group(group)
         .w(px(width))
+        .h(px(height(width)))
+        .flex_none()
+        .p(px(PAD))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .rounded(px(18.))
+        .border_1()
+        .border_color(if selected {
+            theme::bone()
+        } else {
+            gpui::transparent_black().into()
+        })
+        .hover(|s| s.bg(theme::surf()))
         .cursor_pointer()
-        .child(
-            // Il bordo della scelta sta fuori dalla miniatura.
-            div()
-                .m(px(-5.))
-                .p(px(3.))
-                .border_2()
-                .border_color(if selected {
-                    theme::bone()
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .rounded(px(17.))
-                .child(th),
-        )
+        .child(th)
         .child(match editing {
             Some(input) => div()
-                .mt(px(6.))
-                .h(px(24.))
+                .h(px(20.))
                 .px(px(6.))
                 .rounded(px(6.))
                 .bg(theme::graphite())
                 .border_1()
                 .border_color(theme::bone())
+                .text_size(px(13.))
                 .child(input)
                 .into_any_element(),
             None => div()
-                .mt(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .child(badge(&clip.game, 15.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(display_title(clip)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(13.))
-                        .text_color(theme::muted())
-                        .child(when),
-                )
+                .flex_none()
+                .px(px(2.))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(display_title(clip))
                 .into_any_element(),
         })
+        .child(
+            div()
+                .px(px(2.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(theme::dim())
+                .child(badge(&clip.game, 14.))
+                .child(div().truncate().child(match clip.edited {
+                    Some(e) => format!("{}, modificata {}", clip.game, fmt_when(e, now)),
+                    None => format!("{}, {}", clip.game, fmt_when(clip.created, now)),
+                })),
+        )
         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
             this.click_card(id, ev.modifiers(), cx);
             if this.rename.as_ref().is_none_or(|r| r.id != id) {
                 window.focus(&this.focus);
             }
             if ev.click_count() >= 2 {
-                this.watch(id, window, cx);
+                this.open_player(id, false, window, cx);
             }
         }))
         .on_mouse_down(
