@@ -17,15 +17,29 @@ const TYPING: Duration = Duration::from_millis(600);
 const MIN_CHARS: usize = 2;
 /// Miniature scaricate insieme.
 const AT_ONCE: usize = 3;
-const IDEAS: [&str; 7] = [
-    "boom",
-    "laugh",
-    "applause",
-    "sad trombone",
-    "crickets",
-    "buzzer",
-    "drum roll",
-];
+/// Parole pronte, prima di cercare.
+fn ideas(kind: Kind) -> [&'static str; 7] {
+    match kind {
+        Kind::Sound => [
+            "boom",
+            "laugh",
+            "applause",
+            "sad trombone",
+            "crickets",
+            "buzzer",
+            "drum roll",
+        ],
+        Kind::Image => [
+            "bomb",
+            "clown",
+            "skull",
+            "money",
+            "sunglasses",
+            "fire",
+            "thumbs up",
+        ],
+    }
+}
 
 /// Uno solo per tutta l'app: tiene il token. La chiave arriva dalla CI
 /// (segreti del repo); senza, Openverse concede poche ricerche al giorno.
@@ -52,8 +66,7 @@ pub(super) struct Online {
     results: Results,
     /// Cambia a ogni ricerca: le risposte di quelle vecchie si buttano.
     turn: u64,
-    /// `None` = miniatura non leggibile.
-    thumbs: HashMap<String, Option<Arc<RenderImage>>>,
+    thumbs: HashMap<String, Arc<RenderImage>>,
     /// Già copiati nella raccolta da quando l'editor è aperto.
     saved: HashMap<String, PathBuf>,
     /// In scaricamento.
@@ -66,7 +79,7 @@ pub(super) struct Online {
 
 impl Online {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Root>) -> Online {
-        let search = cx.new(|cx| TextInput::new("Cerca online", cx));
+        let search = cx.new(|cx| TextInput::new("Cerca online, in inglese", cx));
         let sub = cx.subscribe_in(
             &search,
             window,
@@ -104,8 +117,7 @@ impl Online {
         self.stop_listening();
         self.turn += 1;
         self.results = Results::Idle;
-        self.trash
-            .extend(self.thumbs.drain().filter_map(|(_, i)| i));
+        self.trash.extend(self.thumbs.drain().map(|(_, i)| i));
         let _ = std::fs::remove_dir_all(tmp_dir());
     }
 
@@ -130,7 +142,7 @@ impl Online {
 
 /// File scaricati per ascoltarli o per copiarli nella raccolta.
 fn tmp_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("clipping-online-{}", std::process::id()))
+    std::env::temp_dir().join("clipping-online")
 }
 
 /// Scarica `f`, se non c'è già. Da chiamare fuori dal thread della finestra.
@@ -202,7 +214,7 @@ impl Root {
         let Some(o) = self.online() else { return };
         o.stop_listening();
         o.turn += 1;
-        o.trash.extend(o.thumbs.drain().filter_map(|(_, i)| i));
+        o.trash.extend(o.thumbs.drain().map(|(_, i)| i));
         let (turn, kind) = (o.turn, o.kind);
         let text = o.search.read(cx).text().trim().to_string();
         cx.notify();
@@ -272,14 +284,19 @@ impl Root {
                     let Some(o) = r.online().filter(|o| o.turn == turn) else {
                         return false;
                     };
-                    let img = match img {
-                        Ok(b) => Some(Arc::new(RenderImage::new(vec![image::Frame::new(b)]))),
+                    match img {
+                        Ok(b) => {
+                            let img = RenderImage::new(vec![image::Frame::new(b)]);
+                            o.thumbs.insert(id, Arc::new(img));
+                        }
+                        // Senza miniatura di solito manca anche il file.
                         Err(e) => {
                             crate::log_msg(&format!("openverse, miniatura: {e}"));
-                            None
+                            if let Results::Done(v) = &mut o.results {
+                                v.retain(|f| f.id != id);
+                            }
                         }
-                    };
-                    o.thumbs.insert(id, img);
+                    }
                     cx.notify();
                     true
                 });
@@ -387,7 +404,7 @@ impl Root {
         let text = o.search.read(cx).text().to_string();
         let results =
             match &o.results {
-                Results::Idle => self.online_ideas(cx),
+                Results::Idle => self.online_ideas(o.kind, cx),
                 Results::Busy => note(None, "Cerco…"),
                 Results::Failed(why) => div()
                     .flex()
@@ -453,15 +470,14 @@ impl Root {
                     .overflow_y_scroll()
                     .child(div().p(px(2.)).child(results)),
             )
-            .child(self.online_sites(&text))
+            .child(online_sites(&text, !matches!(o.results, Results::Idle)))
             .into_any_element()
     }
 
-    /// Prima di cercare: qualche parola pronta.
-    fn online_ideas(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut ideas = div().flex().flex_wrap().gap(px(6.));
-        for (n, word) in IDEAS.into_iter().enumerate() {
-            ideas = ideas.child(
+    fn online_ideas(&self, kind: Kind, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div().flex().flex_wrap().gap(px(6.));
+        for (n, word) in ideas(kind).into_iter().enumerate() {
+            row = row.child(
                 secondary(("ed-online-idea", n), word)
                     .h(px(30.))
                     .px(px(12.))
@@ -475,68 +491,7 @@ impl Root {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(ideas)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::dim())
-                    .child("In inglese trovi molto di più."),
-            )
-            .into_any_element()
-    }
-
-    fn online_sites(&self, text: &str) -> impl IntoElement + use<> {
-        let site = |id: &'static str, name: &'static str, url: String| {
-            secondary(id, name)
-                .h(px(30.))
-                .px(px(11.))
-                .gap(px(6.))
-                .text_size(px(12.))
-                .child(
-                    svg()
-                        .path(theme::icon("ext"))
-                        .size(px(12.))
-                        .flex_none()
-                        .text_color(theme::muted()),
-                )
-                .tooltip(tip(format!("Apri {name} nel browser")))
-                .on_click(move |_, _, cx| cx.open_url(&url))
-        };
-        div()
-            .flex_none()
-            .pt(px(10.))
-            .border_t_1()
-            .border_color(theme::line())
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Meme famosi"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(site(
-                        "ed-online-sg",
-                        "SoundboardGuys",
-                        "https://soundboardguys.com/categories/meme".into(),
-                    ))
-                    .child(site("ed-online-giphy", "GIPHY", giphy_url(text))),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::dim())
-                    .child("Scarichi dal browser e trascini qui."),
-            )
+        row.into_any_element()
     }
 
     fn online_sound(
@@ -638,7 +593,7 @@ impl Root {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(theme::raised())
-                    .children(thumb.cloned().flatten().map(|i| {
+                    .children(thumb.cloned().map(|i| {
                         img(i)
                             .absolute()
                             .top_0()
@@ -682,6 +637,64 @@ impl Root {
             .tooltip(tip(add_tip(o, f)))
             .on_click(cx.listener(move |this, _, _, cx| this.online_add(&add, cx)))
     }
+}
+
+/// Tasti che aprono i siti dei meme famosi; `small` = senza spiegazioni, per
+/// lasciare posto ai risultati.
+fn online_sites(text: &str, small: bool) -> impl IntoElement + use<> {
+    let site = |id: &'static str, name: &'static str, url: String| {
+        secondary(id, name)
+            .h(px(30.))
+            .px(px(11.))
+            .gap(px(6.))
+            .text_size(px(12.))
+            .child(
+                svg()
+                    .path(theme::icon("ext"))
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(theme::muted()),
+            )
+            .tooltip(tip(format!(
+                "Meme famosi: apri {name} nel browser, scarica e trascina qui"
+            )))
+            .on_click(move |_, _, cx| cx.open_url(&url))
+    };
+    div()
+        .flex_none()
+        .pt(px(10.))
+        .border_t_1()
+        .border_color(theme::line())
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .when(!small, |d| {
+            d.child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Meme famosi"),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(site(
+                    "ed-online-sg",
+                    "SoundboardGuys",
+                    "https://soundboardguys.com/categories/meme".into(),
+                ))
+                .child(site("ed-online-giphy", "GIPHY", giphy_url(text))),
+        )
+        .when(!small, |d| {
+            d.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::dim())
+                    .child("Scarichi dal browser e trascini qui."),
+            )
+        })
 }
 
 /// Spunta "nella raccolta", o puntini mentre si scarica.
