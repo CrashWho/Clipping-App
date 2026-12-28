@@ -25,7 +25,7 @@ clipping-audio = { path = "../crates/clipping-audio" }
 clipping-capture = { path = "../crates/clipping-capture" }
 clipping-media = { path = "../crates/clipping-media" }
 clipping-gfx = { path = "../crates/clipping-gfx" }
-gpui = "=0.2.2"
+gpui = "=0.3.0"
 unicode-segmentation = "1"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "ico", "gif"] }
