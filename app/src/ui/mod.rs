@@ -17,7 +17,6 @@ use crate::library::{Job, LibraryService};
 use crate::upload::UploadService;
 
 mod card;
-mod clips;
 mod editor;
 mod export_dialog;
 mod export_setup;
@@ -35,7 +34,6 @@ mod selection;
 mod settings;
 mod shell;
 mod space;
-mod stage;
 pub mod theme;
 mod thumb_cache;
 mod upload_dialog;

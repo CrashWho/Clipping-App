@@ -1,15 +1,14 @@
 //! Preferite (stella, tasto P) e clip in scadenza per la pulizia automatica.
 
 use clipping_core::cleanup::expiry_label;
-use clipping_core::library::{Clip, display_title};
+use clipping_core::library::{Clip, Filter};
 use gpui::{
-    App, Context, FontWeight, IntoElement, KeyBinding, ParentElement, Styled, Window, actions, div,
-    px, svg,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, StatefulInteractiveElement, Styled, Window, actions, div,
+    prelude::FluentBuilder, px, svg,
 };
 
-use super::clips::List;
 use super::menu::LIB_KEYS;
-use super::notice::Action;
 use super::shell::{Page, Root};
 use super::{Ui, theme};
 use crate::library::Job;
@@ -18,7 +17,10 @@ use crate::ui_logic::star_on;
 actions!(library, [ToggleFavorite]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("p", ToggleFavorite, Some(LIB_KEYS))]);
+    cx.bind_keys([
+        KeyBinding::new("p", ToggleFavorite, Some(LIB_KEYS)),
+        KeyBinding::new("p", ToggleFavorite, Some("Player")),
+    ]);
 }
 
 pub(super) fn star_icon(on: bool) -> &'static str {
@@ -73,27 +75,7 @@ impl Root {
             .map(|c| c.favorite)
             .collect();
         if !stars.is_empty() {
-            let on = star_on(&stars);
-            lib.send(Job::SetFavorite(ids.clone(), on));
-            // Le clip che escono dall'elenco: la scelta passa a quella
-            // accanto, e una stella tolta per sbaglio si rimette.
-            if self.page == Page::Clips && !on && self.clips.list == List::Favorites {
-                self.leave_clips(&ids);
-                if let [id] = ids[..] {
-                    let name = all
-                        .iter()
-                        .find(|c| c.id == id)
-                        .map(display_title)
-                        .unwrap_or_default();
-                    self.show_undo(
-                        format!("«{name}» tolta dalle preferite"),
-                        Action::Restar(id),
-                        cx,
-                    );
-                }
-            } else if on && self.clips.grid && self.clips.expiring {
-                self.leave_clips(&ids);
-            }
+            lib.send(Job::SetFavorite(ids, star_on(&stars)));
         }
     }
 
@@ -106,12 +88,100 @@ impl Root {
         if self.upload_dlg.is_some() || self.props.is_some() {
             return;
         }
-        let ids = if self.many() {
-            self.multi.clone()
-        } else {
-            self.target().into_iter().collect()
+        let ids = match (&self.page, &self.player) {
+            (Page::Player, Some(p)) => vec![p.id],
+            (Page::Home | Page::Library | Page::Uploaded, _) if self.many() => self.multi.clone(),
+            (Page::Home | Page::Library | Page::Uploaded, _) => self.selected.into_iter().collect(),
+            _ => return,
         };
         self.toggle_favorite(ids, cx);
+    }
+
+    /// Clip in scadenza da segnalare in fondo alla Libreria.
+    pub(super) fn expiring_shown(&self, cx: &App) -> usize {
+        if self.page != Page::Library || self.many() || self.lib_filter == Filter::Expiring {
+            return 0;
+        }
+        cx.global::<Ui>()
+            .library
+            .snapshot()
+            .iter()
+            .filter(|c| c.expires.is_some() && !self.is_pending_delete(c.id))
+            .count()
+    }
+
+    /// Barra "3 clip in scadenza. Con la stella le tieni."
+    pub(super) fn render_expiring_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.expiring_shown(cx);
+        if n == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .bottom(px(28.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("expiring-bar")
+                        .occlude()
+                        .h(px(52.))
+                        .pl(px(18.))
+                        .pr(px(6.))
+                        .rounded_full()
+                        .bg(theme::raised())
+                        .border_1()
+                        .border_color(theme::line_menu())
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            svg()
+                                .path(theme::icon("clock"))
+                                .size(px(16.))
+                                .text_color(theme::bone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{n} clip in scadenza.")),
+                                )
+                                .child(div().text_color(theme::muted()).child(if n == 1 {
+                                    "Con la stella la tieni."
+                                } else {
+                                    "Con la stella le tieni."
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("expiring-show")
+                                .h(px(40.))
+                                .px(px(16.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .bg(theme::bone())
+                                .text_color(theme::graphite())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .hover(|s| s.opacity(0.9))
+                                .child("Mostra")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.lib_filter = Filter::Expiring;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Pulizia ferma: lo si dice una volta per motivo.
@@ -140,11 +210,23 @@ pub(super) fn star_button(clip: &Clip, cx: &mut Context<Root>) -> impl IntoEleme
     )
 }
 
-/// Elenco vuoto. `narrowed`: c'è anche un gioco scelto o una ricerca.
-pub(super) fn empty_text(list: List, narrowed: bool) -> &'static str {
-    match list {
-        List::Uploaded if !narrowed => "Nessuna clip caricata.",
-        List::Favorites if !narrowed => "Nessuna preferita. Scegli una clip e premi P.",
+/// Vuota: dipende dal filtro scelto.
+pub(super) fn empty_text(filter: &Filter, searching: bool) -> &'static str {
+    match filter {
+        Filter::Uploaded if !searching => "Nessuna clip caricata.",
+        Filter::Favorites if !searching => "Nessuna preferita. Scegli una clip e premi P.",
         _ => "Nessuna clip trovata.",
     }
+}
+
+/// Stella piccola accanto al titolo (elenco della Home).
+pub(super) fn star_mark(on: bool) -> impl IntoElement {
+    div().when(on, |d| {
+        d.flex_none().child(
+            svg()
+                .path(theme::icon("star-on"))
+                .size(px(13.))
+                .text_color(theme::bone()),
+        )
+    })
 }

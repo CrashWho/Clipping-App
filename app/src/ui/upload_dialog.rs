@@ -185,14 +185,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         // Invio: conferma il caricamento se la finestra è aperta, altrimenti
-        // guarda la clip scelta.
+        // apre la clip scelta nell'editor.
         if self.upload_dlg.is_some() {
             self.confirm_upload_dialog(cx);
-        } else if let Some(id) = self.target()
+        } else if let Some(id) = self.selected
             && self.menu.is_none()
-            && !self.many()
+            && self.props.is_none()
         {
-            self.watch(id, window, cx);
+            self.open_editor(id, window, cx);
         }
     }
 

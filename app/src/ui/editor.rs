@@ -1,5 +1,5 @@
-//! Pagina Editor: una sola barra in alto, anteprima grande, pannello a destra
-//! (Media, Elemento, Colore, Audio), strumenti e timeline sotto. Il progetto vive in `<clip>.clipproj`; la clip originale
+//! Pagina Editor: media a sinistra, anteprima al centro, proprietà a destra,
+//! timeline sotto. Il progetto vive in `<clip>.clipproj`; la clip originale
 //! non viene mai toccata.
 
 use std::cell::Cell;
@@ -29,15 +29,12 @@ use gpui::{
 use super::input::{InputEvent, TextInput};
 use super::player::primary_button;
 use super::projects::ProjRef;
-use super::ring::dial;
 use super::shell::{Page, Root, tip};
 use super::widgets::{dropdown, fraction_at, segmented_with, slider};
 use super::{Ui, theme};
-use crate::bridge::TrayCmd;
 use crate::editor::preview::{Preview, preview_width};
 use crate::ui_logic::{
-    MediaKind, buffer_lines, clock, file_name, fit_zoom, media_kind, ruler_step_us, us_to_x,
-    x_to_us,
+    MediaKind, file_name, fit_zoom, media_kind, ruler_step_us, us_to_x, x_to_us,
 };
 
 actions!(
@@ -78,8 +75,6 @@ const ROW_H: f32 = 34.0;
 const ROW_GAP: f32 = 4.0;
 const RULER_H: f32 = 22.0;
 const HEAD_W: f32 = 118.0;
-/// Margine laterale dell'editor.
-const ED_PAD: f32 = 20.0;
 /// Distanza dal bordo di un elemento che vale come presa per il trim.
 const EDGE_PX: f32 = 7.0;
 /// Margine sopra e sotto gli elementi nella loro traccia.
@@ -374,13 +369,8 @@ pub struct EditorView {
     font_menu: bool,
     /// Menu della transizione in entrata aperto.
     trans_menu: bool,
-    /// Scheda del pannello a destra.
+    /// Scheda del pannello Proprietà (Elemento, Colore, Audio).
     props_tab: PropsTab,
-    /// Elemento per cui la scheda è già stata scelta: selezionandone un altro
-    /// da Media si passa alle sue proprietà.
-    tab_for: Option<u64>,
-    /// Menu della risoluzione dell'anteprima aperto.
-    res_menu: bool,
     /// Diamante scelto sulla timeline: elemento e tempo dal suo inizio.
     sel_key: Option<(u64, i64)>,
     /// Titolo per cui la scrittura ha già il suo passo di annulla.
@@ -471,10 +461,9 @@ impl EditorView {
 const NEWER: &str = "Il progetto è stato creato con una versione più nuova di Clipping: \
                      aggiorna per aprirlo.";
 
-/// Schede del pannello a destra.
+/// Schede del pannello Proprietà, come nel mockup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PropsTab {
-    Media,
     Element,
     Color,
     Audio,
@@ -760,9 +749,7 @@ impl Root {
             fonts: Vec::new(),
             font_menu: false,
             trans_menu: false,
-            props_tab: PropsTab::Media,
-            tab_for: None,
-            res_menu: false,
+            props_tab: PropsTab::Element,
             sel_key: None,
             text_undo: None,
             waves: HashMap::new(),
@@ -775,9 +762,6 @@ impl Root {
         view.read_names(&cx.global::<Ui>().library.snapshot());
         self.editor = Some(view);
         self.menu = None;
-        if self.page != Page::Editor {
-            self.editor_from_home = self.page == Page::Home;
-        }
         self.page = Page::Editor;
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(|p| file_name(p)).collect();
@@ -836,12 +820,10 @@ impl Root {
             cx.drop_image(img, Some(window));
         }
         if self.page == Page::Editor {
-            self.page = if self.editor_from_home {
-                Page::Home
-            } else if e.is_montage() {
+            self.page = if e.is_montage() {
                 Page::Projects
             } else {
-                Page::Clips
+                Page::Library
             };
         }
         self.focus.focus(window);
@@ -2081,46 +2063,40 @@ impl Root {
         } else {
             clip.as_ref().map(|c| c.game.clone()).unwrap_or_default()
         };
-        // Il salvataggio parte da solo poco dopo l'ultima modifica.
-        let saved = if e.changed_at.is_some() {
-            "salvataggio…"
-        } else {
-            "salvato"
-        };
         let sub = format!(
-            "{what}, {}p{}, {}, {saved}",
-            p.width.min(p.height),
+            "{}, {}x{} {} fps, {}",
+            what,
+            p.width,
+            p.height,
             p.fps,
-            clock(p.duration_us())
+            fmt_tc(p.duration_us())
         );
-        let wide = f32::from(window.viewport_size().width) >= 1100.0;
         let top = div()
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(4.))
-            .h(px(60.))
-            .px(px(ED_PAD))
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme::line())
             .child(
-                ghost("ed-back", "back", None)
-                    .ml(px(-10.))
-                    .tooltip(tip(if self.editor_from_home {
-                        "Torna alla Home (Esc). È già tutto salvato."
-                    } else if montage {
-                        "Torna ai progetti (Esc). Il montaggio è già salvato."
-                    } else {
-                        "Torna alle clip (Esc). Il progetto è già salvato."
-                    }))
-                    .on_click(cx.listener(|this, _, w, cx| this.close_editor(w, cx))),
+                ghost(
+                    "ed-back",
+                    "back",
+                    Some(if montage { "Progetti" } else { "Libreria" }),
+                )
+                .tooltip(tip(if montage {
+                    "Torna ai progetti (Esc). Il montaggio è già salvato."
+                } else {
+                    "Torna alla libreria (Esc). Il progetto è già salvato."
+                }))
+                .on_click(cx.listener(|this, _, w, cx| this.close_editor(w, cx))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .flex_none()
-                    .max_w(px(if wide { 480. } else { 300. }))
-                    .overflow_hidden()
-                    .mr(px(12.))
+                    .min_w_0()
                     .line_height(px(18.))
                     .child(
                         div()
@@ -2130,14 +2106,9 @@ impl Root {
                             .truncate()
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::muted())
-                            .whitespace_nowrap()
-                            .child(sub),
-                    ),
+                    .child(div().text_size(px(12.)).text_color(theme::dim()).child(sub)),
             )
+            .child(div().flex_1())
             .child(
                 ghost("ed-undo", "undo", None)
                     .when(!e.doc.can_undo(), |d| d.opacity(0.4))
@@ -2150,18 +2121,12 @@ impl Root {
                     .tooltip(tip("Ripeti (Ctrl+Y)"))
                     .on_click(cx.listener(|this, _, w, cx| this.on_ed_redo(&EdRedo, w, cx))),
             )
-            .child(div().flex_1())
-            .child(self.ed_buffer(wide, cx))
             .child(
                 secondary("ed-export", "Esporta")
-                    .h(px(38.))
-                    .mr(px(8.))
                     .on_click(cx.listener(|this, _, _, cx| this.start_export(false, cx))),
             )
             .child(
                 primary_button("ed-export-up", "upload", "Esporta e carica")
-                    .h(px(38.))
-                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.start_export(true, cx))),
             );
 
@@ -2169,11 +2134,9 @@ impl Root {
             .flex_1()
             .min_h_0()
             .flex()
-            .gap(px(14.))
-            .px(px(ED_PAD))
+            .child(self.ed_media_panel(cx))
             .child(self.ed_stage(cx))
-            .child(self.ed_side(wide, cx));
-        let tools = self.ed_tools(window, cx);
+            .child(self.ed_props(cx));
 
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
@@ -2197,152 +2160,11 @@ impl Root {
             .flex_col()
             .child(top)
             .child(body)
-            .child(tools)
-            .child(self.ed_timeline(cx))
+            .child(self.ed_timeline(window, cx))
             .into_any_element()
     }
 
-    /// Stato del buffer nella barra dell'editor: anello e tempo. Il clic salva
-    /// una clip, o fa ripartire il buffer in pausa.
-    fn ed_buffer(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
-        let st = &self.buffer;
-        let (title, sub) = buffer_lines(st, false);
-        let can_save = st.game.is_some() && !st.paused;
-        let can_resume = st.paused && !st.starting;
-        let alarm = st.problem.is_some() || (st.audio_missing && st.game.is_some());
-        let label = if st.just_saved {
-            "Clip salvata".to_string()
-        } else if can_save && !alarm {
-            sub
-        } else {
-            title.clone()
-        };
-        let hint: SharedString = match &st.problem {
-            Some(why) => format!("{why}. Clic per riprendere il buffer.").into(),
-            None if can_save => {
-                format!("{title}. Clic o {} per salvare.", self.settings.cfg.hotkey).into()
-            }
-            None if can_resume => "Buffer in pausa: clic per riprenderlo".into(),
-            None => title.into(),
-        };
-        div()
-            .id("ed-buffer")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .h(px(38.))
-            .px(px(8.))
-            .mr(px(12.))
-            .rounded_full()
-            .child(dial(st, 30.))
-            .when(wide || alarm, |d| {
-                d.child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if alarm {
-                            theme::danger()
-                        } else if can_save {
-                            theme::bone()
-                        } else {
-                            theme::muted()
-                        })
-                        .child(label),
-                )
-            })
-            .when(can_save || can_resume, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(theme::hover()))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.global::<Ui>().bridge.to_tray(if can_save {
-                            TrayCmd::Save
-                        } else {
-                            TrayCmd::TogglePause
-                        });
-                    }))
-            })
-            .tooltip(move |_, cx| cx.new(|_| super::shell::Tip(hint.clone())).into())
-            .into_any_element()
-    }
-
-    /// Pannello a destra: schede in alto, sotto i media o i valori
-    /// dell'elemento scelto. I file trascinati qui entrano nei media.
-    fn ed_side(&mut self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.editor.as_mut() else {
-            return div().into_any_element();
-        };
-        if e.selected != e.tab_for {
-            e.tab_for = e.selected;
-            if e.selected.is_some() && e.props_tab == PropsTab::Media {
-                e.props_tab = PropsTab::Element;
-            }
-        }
-        let it = e.selected.and_then(|id| e.doc.project.item(id));
-        // Le schede che non valgono per l'elemento scelto sono spente.
-        let mut disabled = Vec::new();
-        if it.is_none_or(|it| matches!(it.source, Source::Audio { .. })) {
-            disabled.push(PropsTab::Color);
-        }
-        if !it.is_some_and(has_audio) {
-            disabled.push(PropsTab::Audio);
-        }
-        let tab = if disabled.contains(&e.props_tab) {
-            PropsTab::Element
-        } else {
-            e.props_tab
-        };
-        let opts: [(PropsTab, SharedString); 4] = [
-            (PropsTab::Media, "Media".into()),
-            (PropsTab::Element, "Elemento".into()),
-            (PropsTab::Color, "Colore".into()),
-            (PropsTab::Audio, "Audio".into()),
-        ];
-        let tabs = segmented_with(
-            "ed-tab",
-            &opts,
-            tab,
-            &disabled,
-            |this, t, cx| {
-                if let Some(e) = this.editor.as_mut() {
-                    e.props_tab = t;
-                    e.font_menu = false;
-                    e.trans_menu = false;
-                }
-                cx.notify();
-            },
-            cx,
-        )
-        .into_any_element();
-        let inner = if tab == PropsTab::Media {
-            self.ed_media(cx)
-        } else {
-            self.ed_props(tab, cx)
-        };
-        div()
-            .id("ed-side")
-            .w(px(if wide { 340. } else { 330. }))
-            .flex_none()
-            .h_full()
-            .rounded(px(16.))
-            .bg(theme::surf())
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(div().flex_none().flex().px(px(16.)).pt(px(14.)).child(tabs))
-            .child(inner)
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::hover()))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                let v = paths.paths().to_vec();
-                this.ed_add_to_media(&v, cx);
-                if let Some(e) = this.editor.as_mut() {
-                    e.props_tab = PropsTab::Media;
-                }
-            }))
-            .into_any_element()
-    }
-
-    /// Scheda Media: i file del progetto e "+ Testo".
-    fn ed_media(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn ed_media_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
         };
@@ -2379,7 +2201,6 @@ impl Root {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ed_drop_files(std::slice::from_ref(&add), cx);
-                        this.stay_on_media();
                     }))
                     .on_drag(MediaDrag(path.clone()), move |_, _, _, cx| {
                         let name = name.clone();
@@ -2420,12 +2241,11 @@ impl Root {
                     .flex_col()
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(10.))
-                    .bg(theme::raised())
+                    .rounded(px(7.))
+                    .bg(theme::surf())
                     .child(
                         div()
                             .text_size(px(12.))
-                            .pr(px(20.))
                             .line_clamp(2)
                             .text_color(if missing {
                                 theme::danger()
@@ -2443,20 +2263,27 @@ impl Root {
             );
         }
         div()
-            .flex_1()
-            .min_h_0()
-            .px(px(16.))
-            .pt(px(14.))
-            .pb(px(16.))
+            .id("ed-media")
+            .w(px(200.))
+            .flex_none()
+            .h_full()
+            .p(px(12.))
+            .border_r_1()
+            .border_color(theme::line())
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
-                div().flex_none().flex().child(
-                    secondary("ed-text", "+ Testo")
-                        .tooltip(tip("Titolo alla testina"))
-                        .on_click(cx.listener(|this, _, _, cx| this.ed_add_text(cx))),
-                ),
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted())
+                    .child("Media del progetto"),
+            )
+            .child(
+                secondary("ed-text", "+ Testo")
+                    .tooltip(tip("Titolo alla testina"))
+                    .on_click(cx.listener(|this, _, _, cx| this.ed_add_text(cx))),
             )
             .child(
                 div()
@@ -2464,33 +2291,26 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(list.flex_none())
+                    .child(list),
+            )
             .child(
                 div()
-                    .flex_none()
                     .p(px(12.))
-                    .rounded(px(12.))
+                    .rounded(px(14.))
                     .border_1()
                     .border_dashed()
                     .border_color(theme::line_strong())
-                    .text_color(theme::muted())
-                    .text_size(px(12.))
+                    .text_color(theme::dim())
+                    .text_size(px(11.5))
                     .text_center()
-                    .child("Trascina qui video, immagini o audio, poi portali sulla timeline. Ctrl+V incolla un'immagine."),
-            ),
+                    .child("Trascina qui video, immagini o audio per averli nei media; poi trascinali sulla timeline. Ctrl+V incolla un'immagine in timeline."),
             )
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::hover()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let v = paths.paths().to_vec();
+                this.ed_add_to_media(&v, cx);
+            }))
             .into_any_element()
-    }
-
-    /// Un media messo in timeline si seleziona da solo: la scheda resta
-    /// Media, così se ne aggiungono altri di fila.
-    fn stay_on_media(&mut self) {
-        if let Some(e) = self.editor.as_mut() {
-            e.tab_for = e.selected;
-        }
     }
 
     fn ed_stage(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2499,12 +2319,9 @@ impl Root {
         };
         let p = &e.doc.project;
         let pos = e.preview.position_us();
+        let playing = e.preview.is_playing();
         let cell = e.stage.clone();
-        let mut canvas_box = div()
-            .relative()
-            .bg(gpui::black())
-            .rounded(px(12.))
-            .overflow_hidden();
+        let mut canvas_box = div().relative().bg(gpui::black()).overflow_hidden();
         let (bw, bh) = match stage_box(e) {
             Some((_, _, k)) => (p.width as f32 * k, p.height as f32 * k),
             None => (0.0, 0.0),
@@ -2522,7 +2339,6 @@ impl Root {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .rounded(px(12.))
                     .object_fit(ObjectFit::Fill),
             );
         }
@@ -2574,13 +2390,62 @@ impl Root {
                         })
                 }));
         }
+        let transport = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .text_color(theme::muted())
+            .child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(px(12.))
+                    .flex()
+                    .child(div().text_color(theme::bone()).child(fmt_tc(pos)))
+                    .child(format!(" / {}", fmt_tc(p.duration_us()))),
+            )
+            .child(
+                ghost("ed-prev", "prev", None)
+                    .tooltip(tip("Frame prima (←)"))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_frame(-1, cx))),
+            )
+            .child(
+                div()
+                    .id("ed-play")
+                    .size(px(38.))
+                    .rounded_full()
+                    .bg(theme::bone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        svg()
+                            .path(theme::icon(if playing { "pause" } else { "tri" }))
+                            .size(px(15.))
+                            .when(!playing, |s| s.ml(px(2.)))
+                            .text_color(theme::graphite()),
+                    )
+                    .tooltip(tip("Riproduci (Spazio)"))
+                    .on_click(cx.listener(|this, _, w, cx| this.on_ed_play(&EdPlay, w, cx))),
+            )
+            .child(
+                ghost("ed-next", "next", None)
+                    .tooltip(tip("Frame dopo (→)"))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_frame(1, cx))),
+            );
         div()
             .id("ed-stage")
             .flex_1()
             .min_w_0()
             .h_full()
+            .p(px(14.))
+            .bg(gpui::rgb(0x141519))
+            .border_r_1()
+            .border_color(theme::line())
             .flex()
             .flex_col()
+            .items_center()
+            .gap(px(10.))
             .child(
                 div()
                     .relative()
@@ -2605,25 +2470,20 @@ impl Root {
                         }),
                     ),
             )
+            .child(transport)
             .into_any_element()
     }
 
-    fn ed_props(&mut self, tab: PropsTab, cx: &mut Context<Self>) -> AnyElement {
+    fn ed_props(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.editor.as_mut() else {
             return div().into_any_element();
         };
-        let panel = div()
-            .px(px(16.))
-            .pt(px(14.))
-            .pb(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(12.));
+        let panel = div().p(px(14.)).flex().flex_col().gap(px(12.));
         let Some(it) = e.selected.and_then(|id| e.doc.project.item(id)).cloned() else {
             return props_scroll(
                 panel.child(
                     div()
-                        .text_color(theme::muted())
+                        .text_color(theme::dim())
                         .child("Seleziona un elemento sulla timeline o nell'anteprima."),
                 ),
             );
@@ -2636,12 +2496,29 @@ impl Root {
             .map(|t| e.doc.project.tracks[t].name.clone())
             .unwrap_or_default();
         let visual = !matches!(it.source, Source::Audio { .. });
+        let has_audio = matches!(
+            it.source,
+            Source::Audio { .. } | Source::Video { audio: true, .. }
+        );
         // Testina rispetto all'elemento, per i keyframe.
         let rel = it.rel(e.preview.position_us());
         let key_tol = e.doc.project.frame_us() / 2;
         let trans = visual
             .then(|| e.doc.project.partner(it.id).map(|_| it.trans_in))
             .flatten();
+        // Scheda: se quella scelta non vale per l'elemento si torna a Elemento.
+        let mut disabled = Vec::new();
+        if !visual {
+            disabled.push(PropsTab::Color);
+        }
+        if !has_audio {
+            disabled.push(PropsTab::Audio);
+        }
+        let tab = if disabled.contains(&e.props_tab) {
+            PropsTab::Element
+        } else {
+            e.props_tab
+        };
         let mut knobs: Vec<Knob> = Vec::new();
         match tab {
             PropsTab::Element => {
@@ -2673,9 +2550,30 @@ impl Root {
                 }
             }
             PropsTab::Audio => knobs.extend([Knob::Volume, Knob::TrackVolume]),
-            PropsTab::Media => {}
         }
+        let tab_opts: [(PropsTab, SharedString); 3] = [
+            (PropsTab::Element, "Elemento".into()),
+            (PropsTab::Color, "Colore".into()),
+            (PropsTab::Audio, "Audio".into()),
+        ];
+        let tabs = segmented_with(
+            "ed-tab",
+            &tab_opts,
+            tab,
+            &disabled,
+            |this, t, cx| {
+                if let Some(e) = this.editor.as_mut() {
+                    e.props_tab = t;
+                    e.font_menu = false;
+                    e.trans_menu = false;
+                }
+                cx.notify();
+            },
+            cx,
+        )
+        .into_any_element();
         let mut col = panel
+            .child(tabs)
             .child(
                 div()
                     .flex()
@@ -2860,70 +2758,61 @@ impl Root {
         props_scroll(col)
     }
 
-    /// Strumenti fra anteprima e timeline: tagli a sinistra, riproduzione al
-    /// centro, vista a destra.
-    fn ed_tools(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn ed_timeline(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.editor.as_ref() else {
             return div().into_any_element();
         };
         let p = &e.doc.project;
+        let order = display_order(p);
         let pos = e.preview.position_us();
-        let playing = e.preview.is_playing();
+        let (zoom, scroll) = (e.zoom, e.scroll_us);
+        let cur_h = e.preview_h;
+        // Risoluzione dell'anteprima: scelta segmentata, bianco osso la attiva.
+        let mut res = div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded_full()
+            .bg(theme::surf())
+            .child(
+                div()
+                    .px(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(theme::dim())
+                    .child("Anteprima"),
+            );
+        for h in clipping_core::config::EDITOR_PREVIEWS {
+            let on = h == cur_h;
+            res = res.child(
+                div()
+                    .id(("ed-res", h as usize))
+                    .px(px(10.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(theme::bone()).text_color(theme::graphite()))
+                    .when(!on, |d| {
+                        d.text_color(theme::muted())
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::bone()))
+                    })
+                    .child(format!("{h}p"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.ed_set_preview_res(h, cx))),
+            );
+        }
         let main = p.tracks.iter().position(|x| x.kind == TrackKind::Video);
         let gaps = main.is_some_and(|t| !p.gaps(t).is_empty());
         // Finestra stretta: via i suggerimenti dei tasti, così la riga ci sta.
         let keys = f32::from(window.viewport_size().width) >= 1120.0;
-        let time = |us: i64, color: gpui::Hsla| {
-            div()
-                .w(px(74.))
-                .font_family(theme::MONO)
-                .text_size(px(13.))
-                .text_color(color)
-                .child(fmt_tc(us))
-        };
-        let transport = div()
+        let tools = div()
             .flex()
             .items_center()
-            .flex_none()
-            .gap(px(8.))
-            .text_color(theme::muted())
-            .child(time(pos, theme::bone().into()).text_right())
-            .child(
-                ghost("ed-prev", "prev", None)
-                    .tooltip(tip("Frame prima (←)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.step_frame(-1, cx))),
-            )
-            .child(
-                div()
-                    .id("ed-play")
-                    .size(px(38.))
-                    .rounded_full()
-                    .bg(theme::bone())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(
-                        svg()
-                            .path(theme::icon(if playing { "pause" } else { "tri" }))
-                            .size(px(15.))
-                            .when(!playing, |s| s.ml(px(2.)))
-                            .text_color(theme::graphite()),
-                    )
-                    .tooltip(tip("Riproduci (Spazio)"))
-                    .on_click(cx.listener(|this, _, w, cx| this.on_ed_play(&EdPlay, w, cx))),
-            )
-            .child(
-                ghost("ed-next", "next", None)
-                    .tooltip(tip("Frame dopo (→)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.step_frame(1, cx))),
-            )
-            .child(time(p.duration_us(), theme::muted().into()));
-        let left = div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
+            .mb(px(6.))
             .child(
                 secondary("ed-split", "Dividi")
                     .gap(px(8.))
@@ -2945,13 +2834,7 @@ impl Root {
                     .when(keys, |d| d.child(super::shell::kbd_plain("Canc")))
                     .when(e.selected.is_none(), |d| d.opacity(0.4))
                     .on_click(cx.listener(|this, _, w, cx| this.on_ed_delete(&EdDelete, w, cx))),
-            );
-        let right = div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
+            )
             .child(
                 secondary("ed-gaps", "Chiudi i buchi")
                     .when(!gaps, |d| d.opacity(0.4))
@@ -2960,153 +2843,33 @@ impl Root {
                             .on_click(cx.listener(|this, _, _, cx| this.ed_close_gaps(cx)))
                     }),
             )
+            .child(div().flex_1())
             .child(
-                secondary("ed-fitz", "Adatta")
-                    .tooltip(tip("Tutta la timeline nella finestra"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(e) = this.editor.as_mut() {
-                            e.fitted = false;
-                            e.scroll_us = 0;
-                        }
-                        cx.notify();
-                    })),
+                secondary("ed-addv", "+ Traccia video").on_click(cx.listener(|this, _, _, cx| {
+                    this.ed_edit(cx, |p, _, _, _| {
+                        p.add_track(TrackKind::Video);
+                        Ok(())
+                    })
+                })),
             )
-            .child(self.res_pill(cx));
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .h(px(62.))
-            .px(px(ED_PAD))
-            .child(left)
-            .child(transport)
-            .child(right)
-            .into_any_element()
-    }
-
-    /// Risoluzione dell'anteprima: pillola che si apre verso l'alto.
-    fn res_pill(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.editor.as_ref() else {
-            return div().into_any_element();
-        };
-        let (cur, open) = (e.preview_h, e.res_menu);
-        let head = div()
-            .id("ed-res")
-            .h(px(32.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .cursor_pointer()
-            .font_weight(FontWeight::MEDIUM)
             .child(
-                svg()
-                    .path(theme::icon("eye"))
-                    .size(px(15.))
-                    .text_color(theme::muted()),
+                secondary("ed-adda", "+ Traccia audio").on_click(cx.listener(|this, _, _, cx| {
+                    this.ed_edit(cx, |p, _, _, _| {
+                        p.add_track(TrackKind::Audio);
+                        Ok(())
+                    })
+                })),
             )
-            .child(format!("{cur}p"))
-            .when(!open, |d| {
-                d.tooltip(tip("Risoluzione dell'anteprima, l'export non cambia"))
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(e) = this.editor.as_mut() {
-                    e.res_menu = !e.res_menu;
-                }
-                cx.notify();
-            }));
-        let mut pill = div()
-            .id("ed-res-pill")
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .w_full()
-            .rounded(px(16.))
-            .bg(theme::raised())
-            .when(!open, |d| d.hover(|s| s.bg(theme::line_strong())))
-            .flex()
-            .flex_col();
-        if open {
-            let mut opts = div().flex().flex_col().p(px(4.));
-            for h in clipping_core::config::EDITOR_PREVIEWS {
-                let on = h == cur;
-                opts = opts.child(
-                    div()
-                        .id(("ed-res-opt", h as usize))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .when(on, |d| d.bg(theme::bone()).text_color(theme::graphite()))
-                        .when(!on, |d| {
-                            d.text_color(theme::muted())
-                                .hover(|s| s.bg(theme::hover_strong()).text_color(theme::bone()))
-                        })
-                        .child(format!("{h}p"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(e) = this.editor.as_mut() {
-                                e.res_menu = false;
-                            }
-                            this.ed_set_preview_res(h, cx);
-                        })),
-                );
-            }
-            pill = pill
-                .occlude()
-                .shadow_lg()
-                .child(opts)
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .child(
+                secondary("ed-fitz", "Adatta").on_click(cx.listener(|this, _, _, cx| {
                     if let Some(e) = this.editor.as_mut() {
-                        e.res_menu = false;
+                        e.fitted = false;
+                        e.scroll_us = 0;
                     }
                     cx.notify();
-                }));
-        }
-        div()
-            .relative()
-            .flex_none()
-            .w(px(94.))
-            .h(px(32.))
-            .child(gpui::deferred(pill.child(head)).with_priority(1))
-            .into_any_element()
-    }
-
-    fn ed_timeline(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.editor.as_ref() else {
-            return div().into_any_element();
-        };
-        let p = &e.doc.project;
-        let order = display_order(p);
-        let pos = e.preview.position_us();
-        let (zoom, scroll) = (e.zoom, e.scroll_us);
-        let main = p.tracks.iter().position(|x| x.kind == TrackKind::Video);
-        let add = div()
-            .flex()
-            .pl(px(HEAD_W + 8.0 - 12.0))
-            .pt(px(4.))
-            .child(
-                ghost("ed-addv", "plus", Some("Traccia video")).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.ed_edit(cx, |p, _, _, _| {
-                            p.add_track(TrackKind::Video);
-                            Ok(())
-                        })
-                    },
-                )),
+                })),
             )
-            .child(
-                ghost("ed-adda", "plus", Some("Traccia audio")).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.ed_edit(cx, |p, _, _, _| {
-                            p.add_track(TrackKind::Audio);
-                            Ok(())
-                        })
-                    },
-                )),
-            );
+            .child(res);
 
         // Intestazioni delle tracce.
         let mut heads = div()
@@ -3509,7 +3272,6 @@ impl Root {
             .on_drop(cx.listener(|this, d: &MediaDrag, window, cx| {
                 let m = window.mouse_position();
                 this.ed_drop_on_lanes(std::slice::from_ref(&d.0), m, cx);
-                this.stay_on_media();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let m = window.mouse_position();
@@ -3520,18 +3282,21 @@ impl Root {
         // Con molte tracce la timeline prende al massimo metà finestra e scorre.
         div()
             .flex_none()
-            .max_h(gpui::relative(0.42))
+            .max_h(gpui::relative(0.5))
             .flex()
             .flex_col()
-            .px(px(ED_PAD))
+            .border_t_1()
+            .border_color(theme::line())
+            .px(px(16.))
+            .pt(px(8.))
             .pb(px(12.))
+            .child(tools.flex_none())
             .child(
                 div()
                     .id("ed-tracks")
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(div().flex().gap(px(8.)).child(heads).child(lanes))
-                    .child(add),
+                    .child(div().flex().gap(px(8.)).child(heads).child(lanes)),
             )
             .into_any_element()
     }
@@ -3866,12 +3631,14 @@ fn key_diamond(
         )
 }
 
-/// Valori dell'elemento scelto: scorre in verticale quando i valori non
+/// Pannello Proprietà: largo fisso, scorre in verticale quando i valori non
 /// ci stanno (non va mai sopra la timeline).
 fn props_scroll(content: impl IntoElement) -> AnyElement {
     div()
         .id("ed-props")
-        .flex_1()
+        .w(px(290.))
+        .flex_none()
+        .h_full()
         .min_h_0()
         .overflow_y_scroll()
         .child(content)

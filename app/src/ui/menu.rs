@@ -9,8 +9,9 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
+use super::home::fact;
 use super::input::{InputEvent, TextInput};
-use super::shell::{Page, Root, kbd_plain, tip};
+use super::shell::{Root, kbd_plain, tip};
 use super::{Ui, theme};
 use crate::library::Job;
 use crate::shell_ops;
@@ -26,24 +27,23 @@ actions!(
         UploadClip,
         ShowProps,
         FocusSearch,
-        Dismiss,
-        EditClip
+        Dismiss
     ]
 );
 
-/// Contesto delle scorciatoie della libreria fuori dai campi di testo;
-/// non valgono nell'editor (Canc, Invio, U, F2 lì non devono toccare la clip).
+/// Contesto delle scorciatoie della libreria fuori dai campi di testo; non
+/// valgono nel player e nell'editor (Canc, Invio, U, F2 lì non devono
+/// toccare la clip).
 pub(super) const LIB_KEYS: &str =
-    "Library && !TextInput && !HotkeyCapture && !Editor && !ExportSetup";
+    "Library && !TextInput && !HotkeyCapture && !Player && !Editor && !ExportSetup";
 /// Come [`LIB_KEYS`] ma anche dentro i campi di testo.
-const LIB_ANY: &str = "Library && !HotkeyCapture && !Editor && !ExportSetup";
+const LIB_ANY: &str = "Library && !HotkeyCapture && !Player && !Editor && !ExportSetup";
 
 /// Scorciatoie della libreria. U vale solo fuori dai campi di testo, così
-/// resta una lettera mentre si scrive nella ricerca.
+/// resta una lettera mentre si scrive nella ricerca. Invio non fa ancora nulla.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("u", UploadClip, Some(LIB_KEYS)),
-        KeyBinding::new("e", EditClip, Some(LIB_KEYS)),
         KeyBinding::new("alt-enter", ShowProps, Some(LIB_KEYS)),
         KeyBinding::new("enter", super::upload_dialog::ConfirmUpload, Some(LIB_KEYS)),
         KeyBinding::new("f2", RenameClip, Some(LIB_ANY)),
@@ -66,7 +66,7 @@ pub struct Renaming {
     pub input: Entity<TextInput>,
 }
 
-pub(super) fn clip_by_id(cx: &App, id: i64) -> Option<Clip> {
+fn clip_by_id(cx: &App, id: i64) -> Option<Clip> {
     cx.global::<Ui>()
         .library
         .snapshot()
@@ -76,23 +76,6 @@ pub(super) fn clip_by_id(cx: &App, id: i64) -> Option<Clip> {
 }
 
 impl Root {
-    /// La clip su cui agiscono i tasti: quella in primo piano nella Home
-    /// o nella pagina Clip. Con una finestra aperta sopra, nessuna.
-    pub(super) fn target(&self) -> Option<i64> {
-        self.clips
-            .shown
-            .filter(|_| self.on_clips() && self.props.is_none() && self.upload_dlg.is_none())
-    }
-
-    pub(super) fn on_edit_key(&mut self, _: &EditClip, w: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_none()
-            && !self.many()
-            && let Some(id) = self.target()
-        {
-            self.open_editor(id, w, cx);
-        }
-    }
-
     pub(super) fn open_menu(&mut self, id: i64, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = Some(OpenMenu { id, at });
         cx.notify();
@@ -128,16 +111,12 @@ impl Root {
             },
         );
         window.focus(&input.read(cx).focus_handle(cx));
-        // Il campo si vede solo sulla clip in primo piano o in vista.
-        self.selected = Some(id);
-        self.anchor = Some(id);
-        self.clips.follow = true;
         self.rename = Some(Renaming { id, input });
         self.rename_sub = Some(sub);
         cx.notify();
     }
 
-    pub(super) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rename = None;
         self.rename_sub = None;
         window.focus(&self.focus);
@@ -184,7 +163,7 @@ impl Root {
     }
 
     pub(super) fn on_props_key(&mut self, _: &ShowProps, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.target() {
+        if let Some(id) = self.selected {
             self.close_menu(cx);
             self.props = Some(id);
             cx.notify();
@@ -199,7 +178,7 @@ impl Root {
         if self.many() {
             self.close_menu(cx);
             self.upload_many(cx);
-        } else if let Some(id) = self.target() {
+        } else if let Some(id) = self.selected {
             self.close_menu(cx);
             self.start_upload(id, cx);
         }
@@ -249,7 +228,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.target() {
+        if let Some(id) = self.selected {
             self.close_menu(cx);
             self.start_rename(id, window, cx);
         }
@@ -259,7 +238,7 @@ impl Root {
         if self.many() {
             self.close_menu(cx);
             self.delete_clips(self.multi.clone(), cx);
-        } else if let Some(id) = self.target() {
+        } else if let Some(id) = self.selected {
             self.close_menu(cx);
             self.ask_delete(id, cx);
         }
@@ -274,27 +253,16 @@ impl Root {
         window.focus(&self.search.read(cx).focus_handle(cx));
     }
 
-    pub(super) fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu(cx);
-        } else if self.rename.is_some() {
-            self.end_rename(window, cx);
         } else if self.props.take().is_some()
             || std::mem::take(&mut self.settings.space.ask)
             || self.close_upload_dialog(cx)
         {
             cx.notify();
-        } else if !self.clear_multi(cx)
-            && !std::mem::take(&mut self.sort_open)
-            && !std::mem::take(&mut self.clips.game_open)
-            && !self.leave_player(window, cx)
-            && !self.close_notice(cx)
-            && self.page == Page::Clips
-            && self.clips.grid
-            && let Some(id) = self.clips.shown
-        {
-            // Ultimo: dalla griglia si torna alla clip in grande.
-            self.show_stage(id, window, cx);
+        } else if !self.clear_multi(cx) && !std::mem::take(&mut self.sort_open) {
+            self.close_notice(cx);
         } else {
             cx.notify();
         }
@@ -395,21 +363,6 @@ impl Root {
             .into_any_element(),
         )
     }
-}
-
-/// Riga "etichetta, valore" delle proprietà.
-fn fact(label: &'static str, value: String, mono: bool) -> impl IntoElement {
-    let v = div().text_color(theme::bone()).child(value);
-    let v = if mono {
-        v.font_family(theme::MONO).text_size(px(12.5))
-    } else {
-        v
-    };
-    div()
-        .flex()
-        .gap(px(16.))
-        .child(div().w(px(56.)).text_color(theme::dim()).child(label))
-        .child(v)
 }
 
 fn menu_row(

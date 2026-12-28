@@ -1,29 +1,80 @@
-//! Tutte le clip in griglia, divise per giorno; in basso la clip scelta con
-//! le sue azioni. Si disegnano solo le righe in vista.
+//! Griglia delle clip: pagine Libreria, Caricate e Gioco, virtualizzata per righe.
 
-use std::ops::Range;
-
-use clipping_core::library::{Clip, Sort, display_title, fmt_day, fmt_duration, fmt_size};
+use clipping_core::library::{Clip, Filter, fmt_size, games, query};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 
-use super::card::{self, thumb};
-use super::clips::{follow, scroll_to, scrolled};
-use super::favorites::{empty_text, star_icon, star_tip};
-use super::shell::{PAD, Root, TOP_H, UPDATE_H, kbd, tip, update_shown};
+use super::card::{self, PAD};
+use super::favorites::empty_text;
+use super::menu::Renaming;
+use super::shell::{Page, Root, badge};
 use super::{Ui, theme};
-use crate::ui_logic::{FIRESHARE_MISSING, upload_label};
+use crate::ui_logic::columns;
 
-/// Spazio fra le colonne.
-const GAP: f32 = 16.0;
-/// Titolo di un giorno fra le righe.
-const DAY_H: f32 = 44.0;
-/// Riga fissa in alto: il giorno in vista e le pillole.
-const HEAD_H: f32 = 40.0;
-/// Barra in basso con la clip scelta.
-const DOCK_H: f32 = 76.0;
+/// Spazio orizzontale fra le card, oltre al loro padding.
+const GAP: f32 = 2.0;
+
+/// Colonne e larghezza delle card per un contenuto largo `width`.
+pub fn layout(width: f32) -> (usize, f32) {
+    let cols = columns(width);
+    let w = (width + PAD * 2.0 - GAP * (cols as f32 - 1.0)) / cols as f32;
+    (cols, w.floor())
+}
+
+/// Una riga di card.
+pub fn row(
+    clips: &[&Clip],
+    card_w: f32,
+    highlighted: &[i64],
+    rename: Option<&Renaming>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let now = chrono::Local::now().naive_local();
+    let ui = cx.global::<Ui>();
+    let thumbs = ui.library.thumbs_dir().to_path_buf();
+    let uploads = ui.uploads.states();
+    let mut r = div().flex().gap(px(GAP));
+    for c in clips {
+        let editing = rename.filter(|r| r.id == c.id).map(|r| r.input.clone());
+        r = r.child(card::card(
+            c,
+            card_w,
+            highlighted.contains(&c.id),
+            editing,
+            now,
+            &thumbs,
+            uploads.get(&c.id).copied(),
+            cx,
+        ));
+    }
+    r.into_any_element()
+}
+
+/// Intestazione di sezione: titolo, "48 clip, 3,9 GB" e filtri opzionali.
+pub fn rowhead(title: &str, clips: &[&Clip]) -> gpui::Div {
+    let bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .mr(px(6.))
+                .font_family(theme::DISPLAY)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(22.))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .text_color(theme::dim())
+                .child(format!("{} clip, {}", clips.len(), fmt_size(bytes))),
+        )
+}
 
 /// Testo per una lista vuota.
 pub fn empty(text: &'static str) -> impl IntoElement {
@@ -103,333 +154,170 @@ pub fn empty_library(root: &Root) -> impl IntoElement {
     )
 }
 
-/// Titolo di un giorno: "Oggi", "3 clip, 320 MB".
-fn day_head(title: String, clips: &[&Clip]) -> gpui::Div {
-    let bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(
-            div()
-                .font_family(theme::DISPLAY)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(18.))
-                .line_height(px(26.))
-                .child(title),
-        )
-        .child(div().text_color(theme::muted()).child(format!(
-            "{} clip, {}",
-            clips.len(),
-            fmt_size(bytes)
-        )))
-}
-
-pub fn render(
-    root: &mut Root,
-    list: &[&Clip],
-    days: &[Range<usize>],
-    cols: usize,
-    window: &mut Window,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    let today = chrono::Local::now().date_naive();
-    let by_day = matches!(root.clips.sort, Sort::Newest | Sort::Oldest);
-    let title = |d: &Range<usize>| {
-        if by_day {
-            fmt_day(list[d.start].sort_time().date(), today)
-        } else {
-            "Tutte".to_string()
-        }
+/// Pagine Libreria e Caricate.
+pub fn render(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) -> AnyElement {
+    let all = cx.global::<Ui>().library.snapshot();
+    // Tenute tutte: la pillola "In scadenza" non c'è più.
+    if root.lib_filter == Filter::Expiring && all.iter().all(|c| c.expires.is_none()) {
+        root.lib_filter = Filter::All;
+    }
+    let filter = root.filter();
+    let search = root.search_text(cx);
+    let mut list = query(&all, &filter, &search, root.sort);
+    list.retain(|c| !root.is_pending_delete(c.id));
+    root.nav = list.iter().map(|c| c.id).collect();
+    let title = match &root.page {
+        Page::Uploaded => "Caricate".to_string(),
+        _ => "Libreria".to_string(),
     };
-    let width = super::shell::content_width(window);
-    let card_w = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
-    let row_h = card::height(card_w);
-    // Altezza di ogni riga: la prima di un giorno ha il titolo sopra. Quello
-    // del primo giorno sta nella riga fissa.
-    let rows = root.clips.rows.clone();
-    let day_of = |r: &Range<usize>| days.iter().position(|d| d.contains(&r.start)).unwrap_or(0);
-    let headed = |r: &Range<usize>| r.start > 0 && days[day_of(r)].start == r.start;
-    let mut tops = Vec::with_capacity(rows.len());
-    // Il bordo della scelta esce dalla miniatura.
-    let mut total = 6.0;
-    for r in &rows {
-        tops.push(total);
-        total += row_h + if headed(r) { DAY_H } else { 0.0 };
-    }
-    // Sotto resta il posto per le barre che galleggiano.
-    total += 24.0;
-    let view = f32::from(window.viewport_size().height)
-        - TOP_H
-        - HEAD_H
-        - DOCK_H
-        - if update_shown(root) { UPDATE_H } else { 0.0 };
-    let mut at = scrolled(&root.clips.grid_scroll, true).clamp(0.0, (total - view).max(0.0));
-    if std::mem::take(&mut root.clips.follow)
-        && let Some(i) = list.iter().position(|c| Some(c.id) == root.clips.shown)
-        && let Some(r) = rows.iter().position(|r| r.contains(&i))
-    {
-        let h = row_h + if headed(&rows[r]) { DAY_H } else { 0.0 };
-        at = follow(at, view, total, tops[r] - 6.0, h + 6.0);
-        scroll_to(&root.clips.grid_scroll, true, at);
-    }
-
-    // Il giorno della prima riga in vista resta in alto.
-    let first = tops.partition_point(|t| *t <= at + 1.0).saturating_sub(1);
-    let head = div()
-        .flex_none()
-        .h(px(HEAD_H))
-        .px(px(PAD))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .children(rows.get(first).map(|r| {
-            let d = &days[day_of(r)];
-            day_head(title(d), &list[d.clone()])
-        }))
-        .child(div().flex_1())
-        .children(expiring_pill(root, list, cx))
-        .child(root.sort_pill(cx));
-
-    let body: AnyElement = if list.is_empty() {
-        let narrowed = root.clips.game.is_some()
-            || root.clips.expiring
-            || !root.search_text(cx).trim().is_empty();
-        empty(empty_text(root.clips.list, narrowed)).into_any_element()
+    let mut head = rowhead(&title, &list);
+    if root.page == Page::Library && !all.is_empty() {
+        // Spazio elastico e non `ml_auto`: col margine automatico il layout perde
+        // i gap della riga e l'ordine finiva attaccato ai filtri.
+        head = head.child(div().flex_1()).child(chips(root, &all, cx));
     } else {
-        let now = chrono::Local::now().naive_local();
-        let hl = if root.multi.is_empty() {
-            root.clips.shown.into_iter().collect()
-        } else {
-            root.multi.clone()
-        };
-        let mut inner = div().relative().flex_none().w_full().h(px(total));
-        for (r, top) in rows.iter().zip(&tops) {
-            if top + row_h + DAY_H < at || *top > at + view + row_h {
-                continue;
-            }
-            let mut y = *top;
-            if headed(r) {
-                let d = &days[day_of(r)];
-                inner = inner.child(
-                    day_head(title(d), &list[d.clone()])
-                        .absolute()
-                        .left(px(PAD))
-                        .top(px(y + 5.)),
-                );
-                y += DAY_H;
-            }
-            for (col, clip) in list[r.clone()].iter().enumerate() {
-                let x = PAD + col as f32 * (card_w + GAP);
-                inner = inner.child(
-                    div()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .child(card::card(root, clip, card_w, by_day, &hl, now, cx)),
-                );
-            }
-        }
-        div()
-            .id("grid")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&root.clips.grid_scroll)
-            .child(inner)
-            .into_any_element()
+        head = head.child(div().flex_1());
+    }
+    head = head.child(root.sort_pill(cx));
+    let width = super::shell::content_width(window);
+    let (cols, card_w) = layout(width);
+    root.nav_cols = cols;
+    let n = list.len();
+    let rows = n.div_ceil(cols);
+    let body: AnyElement = if all.is_empty() {
+        empty_library(root).into_any_element()
+    } else if n == 0 {
+        empty(empty_text(&filter, !search.is_empty())).into_any_element()
+    } else {
+        uniform_list(
+            "grid",
+            rows,
+            cx.processor(
+                move |this: &mut Root, range: std::ops::Range<usize>, _, cx| {
+                    let all = cx.global::<Ui>().library.snapshot();
+                    let search = this.search_text(cx);
+                    let mut list = query(&all, &this.filter(), &search, this.sort);
+                    list.retain(|c| !this.is_pending_delete(c.id));
+                    let hl = this.highlighted();
+                    range
+                        .map(|r| {
+                            let end = ((r + 1) * cols).min(list.len());
+                            let start = (r * cols).min(end);
+                            row(&list[start..end], card_w, &hl, this.rename.as_ref(), cx)
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
+        )
+        .track_scroll(root.grid_scroll.clone())
+        // Le miniature si allineano al titolo: il padding delle card sta fuori.
+        .mx(px(-PAD))
+        .flex_1()
+        .into_any_element()
     };
-    let shown = root
-        .clips
-        .shown
-        .filter(|_| !root.many())
-        .and_then(|id| list.iter().find(|c| c.id == id).copied());
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
+        .gap(px(18.))
+        .px(px(super::shell::PAD))
+        .pt(px(12.))
         .child(head)
         .child(body)
-        .children(shown.map(|c| dock(c, cx)))
-        // Con più clip scelte qui sopra galleggia la loro barra.
-        .when(root.many(), |d| d.child(div().flex_none().h(px(DOCK_H))))
         .into_any_element()
 }
 
-/// "In scadenza, 4": mostra in griglia solo quelle dell'elenco aperto; c'è
-/// solo se la pulizia ne ha.
-pub(super) fn expiring_pill(
-    root: &Root,
-    list: &[&Clip],
+/// Pillole filtro: "Tutti", preferite, in scadenza (se ce ne sono), giochi.
+fn chips(root: &Root, all: &[Clip], cx: &mut Context<Root>) -> impl IntoElement {
+    let mut row = div().flex().flex_wrap().gap(px(6.)).child(chip(
+        "chip-all".into(),
+        None,
+        "Tutti".into(),
+        root.lib_filter == Filter::All,
+        pick(Filter::All, cx),
+    ));
+    let expiring = all.iter().any(|c| c.expires.is_some());
+    for (id, icon, label, f, show) in [
+        ("chip-fav", "star", "Preferite", Filter::Favorites, true),
+        (
+            "chip-exp",
+            "clock",
+            "In scadenza",
+            Filter::Expiring,
+            expiring,
+        ),
+    ] {
+        if show {
+            let on = root.lib_filter == f;
+            let icon = svg()
+                .path(theme::icon(icon))
+                .size(px(14.))
+                .flex_none()
+                .text_color(if on {
+                    theme::graphite()
+                } else {
+                    theme::muted()
+                });
+            row = row.child(chip(
+                id.into(),
+                Some(icon.into_any_element()),
+                label.into(),
+                on,
+                pick(f, cx),
+            ));
+        }
+    }
+    for (g, _) in games(all) {
+        let f = Filter::Game(g.clone());
+        row = row.child(chip(
+            format!("chip-{g}").into(),
+            Some(badge(&g, 18.)),
+            g.into(),
+            root.lib_filter == f,
+            pick(f, cx),
+        ));
+    }
+    row
+}
+
+/// Clic su una pillola: sceglie il filtro.
+fn pick(
+    f: Filter,
     cx: &mut Context<Root>,
-) -> Option<gpui::Stateful<gpui::Div>> {
-    let n = list.iter().filter(|c| c.expires.is_some()).count();
-    let on = root.clips.grid && root.clips.expiring;
-    let ink = if on {
-        theme::graphite()
-    } else {
-        theme::muted()
-    };
-    (n > 0 || on).then(|| {
-        div()
-            .id("expiring")
-            .h(px(32.))
-            .px(px(14.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .rounded_full()
-            .bg(if on { theme::bone() } else { theme::surf() })
-            .text_color(ink)
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .when(!on, |d| d.hover(|s| s.text_color(theme::bone())))
-            .child(
-                svg()
-                    .path(theme::icon("clock"))
-                    .size(px(14.))
-                    .text_color(ink),
-            )
-            .child(format!("In scadenza, {n}"))
-            .tooltip(tip(
-                "Eliminate presto dalla pulizia: con la stella le tieni",
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.clips.expiring = !on;
-                this.open_grid();
-                this.clips.from_search = false;
-                this.clips.from_home = false;
-                this.clips.follow = true;
-                cx.notify();
-            }))
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |this, _, _, cx| {
+        this.lib_filter = f.clone();
+        cx.notify();
     })
 }
 
-/// La clip scelta, in basso: miniatura, dati e azioni.
-fn dock(clip: &Clip, cx: &mut Context<Root>) -> impl IntoElement {
-    let id = clip.id;
-    let ui = cx.global::<Ui>();
-    let upload = ui.uploads.states().get(&id).copied();
-    let ready = ui.fireshare_ready;
-    let act = |key: &'static str, icon: &str, text: &'static str, color: gpui::Rgba| {
-        div()
-            .id(key)
-            .size(px(40.))
-            .flex_none()
-            .rounded_full()
-            .bg(theme::raised())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::line_strong()))
-            .child(
-                svg()
-                    .path(theme::icon(icon))
-                    .size(px(17.))
-                    .text_color(color),
-            )
-            .tooltip(tip(text))
-    };
-    let send = if upload.is_some() {
-        act("dock-up", "x", "Annulla caricamento", theme::bone())
-            .on_click(cx.listener(move |_, _, _, cx| cx.global::<Ui>().uploads.cancel(id)))
-    } else if let Some(url) = clip.uploaded_url.clone() {
-        act("dock-up", "link", "Copia link", theme::bone()).on_click(cx.listener(
-            move |this, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                this.show_info("Link copiato negli appunti.".into(), cx);
-            },
-        ))
-    } else if ready {
-        act(
-            "dock-up",
-            "upload",
-            "Carica su Fireshare (U)",
-            theme::bone(),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| this.start_upload(id, cx)))
-    } else {
-        act("dock-up", "upload", FIRESHARE_MISSING, theme::dim()).cursor_default()
-    };
-    let sub = match upload {
-        Some(st) => upload_label(st),
-        None => format!(
-            "{}, {}",
-            fmt_duration(clip.duration_ms),
-            fmt_size(clip.size_bytes)
-        ),
-    };
+fn chip(
+    id: SharedString,
+    icon: Option<AnyElement>,
+    label: SharedString,
+    on: bool,
+    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
-        .flex_none()
-        .h(px(DOCK_H))
-        .px(px(PAD))
-        .border_t_1()
-        .border_color(theme::line())
-        .bg(theme::surf())
+        .id(id)
+        .h(px(30.))
         .flex()
         .items_center()
-        .gap(px(10.))
-        .child(thumb(clip, ui.library.thumbs_dir(), 92.0, 52.0, 8.0))
-        .child(
-            div()
-                .ml(px(4.))
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(display_title(clip)),
-                )
-                .child(div().text_color(theme::muted()).child(sub)),
-        )
-        .child(
-            act(
-                "dock-star",
-                star_icon(clip.favorite),
-                star_tip(clip.favorite),
-                theme::bone(),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite(vec![id], cx))),
-        )
-        .child(
-            act("dock-edit", "edit", "Modifica (E)", theme::bone())
-                .on_click(cx.listener(move |this, _, window, cx| this.open_editor(id, window, cx))),
-        )
-        .child(send)
-        .child(
-            act("dock-delete", "trash", "Elimina (Canc)", theme::danger())
-                .on_click(cx.listener(move |this, _, _, cx| this.delete_clips(vec![id], cx))),
-        )
-        .child(
-            div()
-                .id("dock-watch")
-                .ml(px(4.))
-                .h(px(40.))
-                .pl(px(18.))
-                .pr(px(10.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(9.))
-                .rounded_full()
-                .bg(theme::bone())
-                .text_color(theme::graphite())
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.9))
-                .child(
-                    svg()
-                        .path(theme::icon("tri"))
-                        .size(px(12.))
-                        .text_color(theme::graphite()),
-                )
-                .child("Guarda")
-                .child(kbd("Invio", true))
-                .on_click(cx.listener(move |this, _, window, cx| this.watch(id, window, cx))),
-        )
+        .gap(px(8.))
+        .pl(px(if icon.is_some() { 8. } else { 12. }))
+        .pr(px(12.))
+        .rounded_full()
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .when(on, |d| d.bg(theme::bone()).text_color(theme::graphite()))
+        .when(!on, |d| {
+            d.bg(theme::surf())
+                .text_color(theme::muted())
+                .hover(|s| s.text_color(theme::bone()))
+        })
+        .children(icon)
+        .child(label)
+        .on_click(click)
 }

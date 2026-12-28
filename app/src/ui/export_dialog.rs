@@ -156,11 +156,7 @@ impl Root {
                             // I tag si scelgono in libreria: nell'editor Invio
                             // ed Esc andrebbero all'editor sotto la finestra.
                             if r.page == Page::Editor {
-                                r.page = if r.editor_from_home {
-                                    Page::Home
-                                } else {
-                                    Page::Clips
-                                };
+                                r.page = Page::Library;
                             }
                             r.open_upload_dialog(id, cx);
                         }
@@ -254,12 +250,7 @@ impl Root {
         div()
             .absolute()
             .left(px(96.))
-            // Nella Home sta sopra la fascia "Da finire".
-            .bottom(px(if self.page == Page::Home {
-                super::home::TODO_H + 12.
-            } else {
-                28.
-            }))
+            .bottom(px(28.))
             .h(px(40.))
             .max_w(px(420.))
             .pl(px(18.))
