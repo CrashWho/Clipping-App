@@ -1167,6 +1167,7 @@ impl Root {
 
     fn on_ed_play(&mut self, _: &EdPlay, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
+            e.memes.quiet();
             e.preview.toggle();
             cx.notify();
         }

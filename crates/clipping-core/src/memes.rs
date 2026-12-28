@@ -4,6 +4,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Nome della cartella, dentro quella delle clip.
 pub const MEMES_DIR: &str = "Meme";
@@ -53,6 +54,9 @@ pub fn add(src: &Path, dir: &Path) -> io::Result<PathBuf> {
     if src.parent() == Some(dir) {
         return Ok(src.to_path_buf());
     }
+    // Una alla volta: due file con lo stesso nome non si coprono.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     crate::fsutil::copy_into(src, dir)
 }
 

@@ -73,7 +73,14 @@ pub fn read_info(path: &Path) -> Result<Info> {
 
 /// Miniatura BGRA da un PNG, JPEG o GIF in memoria.
 pub fn read_thumb(bytes: &[u8]) -> Result<RgbaImage> {
-    let mut img = small(&image::load_from_memory(bytes)?.to_rgba8());
+    let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    // Per una miniatura non si aprono immagini enormi.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(5000);
+    limits.max_image_height = Some(5000);
+    limits.max_alloc = Some(100 * 1024 * 1024);
+    r.limits(limits);
+    let mut img = small(&r.decode()?.to_rgba8());
     for px in img.chunks_exact_mut(4) {
         px.swap(0, 2);
     }

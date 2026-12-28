@@ -86,6 +86,7 @@ pub struct Openverse {
     /// ricerche al giorno.
     key: Option<(String, String)>,
     token: Mutex<Option<(String, Instant)>>,
+    key_problem: Mutex<Option<String>>,
 }
 
 impl Openverse {
@@ -99,6 +100,7 @@ impl Openverse {
             base: base.to_string(),
             key: key.map(|(id, secret)| (id.to_string(), secret.to_string())),
             token: Mutex::new(None),
+            key_problem: Mutex::new(None),
         }
     }
 
@@ -134,6 +136,11 @@ impl Openverse {
                 Ok(v)
             }
         }
+    }
+
+    /// Perché l'ultima richiesta del token è fallita (una volta sola).
+    pub fn key_problem(&self) -> Option<String> {
+        self.key_problem.lock().unwrap().take()
     }
 
     /// Byte di una miniatura.
@@ -218,7 +225,7 @@ impl Openverse {
         {
             return Some(t.clone());
         }
-        let t: Token = self
+        let asked = self
             .agent
             .post(&format!("{}auth_tokens/token/", self.base))
             .send_form(&[
@@ -226,8 +233,17 @@ impl Openverse {
                 ("client_secret", secret),
                 ("grant_type", "client_credentials"),
             ])
-            .ok()
-            .and_then(|r| serde_json::from_reader(r.into_reader().take(MAX_JSON)).ok())?;
+            .map_err(|e| e.to_string())
+            .and_then(|r| {
+                serde_json::from_reader(r.into_reader().take(MAX_JSON)).map_err(|e| e.to_string())
+            });
+        let t: Token = match asked {
+            Ok(t) => t,
+            Err(e) => {
+                *self.key_problem.lock().unwrap() = Some(e);
+                return None;
+            }
+        };
         let lasts = Duration::from_secs(t.expires_in.saturating_sub(60));
         *kept = Some((t.access_token.clone(), Instant::now() + lasts));
         Some(t.access_token)

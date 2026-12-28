@@ -148,6 +148,12 @@ impl MemePanel {
         self.trash.extend(self.moving.take().and_then(|m| m.image));
     }
 
+    /// L'anteprima parte: gli ascolti si fermano.
+    pub(super) fn quiet(&mut self) {
+        self.listen = None;
+        self.online.stop_listening();
+    }
+
     /// Lascia andare tutto (scheda o editor chiusi).
     pub(super) fn clear(&mut self) {
         self.stop_moving();

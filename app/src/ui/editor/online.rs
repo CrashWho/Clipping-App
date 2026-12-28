@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clipping_core::memes;
 use clipping_share::openverse::{Found, Kind, Openverse, SearchError};
@@ -66,12 +67,15 @@ pub(super) struct Online {
     results: Results,
     /// Cambia a ogni ricerca: le risposte di quelle vecchie si buttano.
     turn: u64,
-    thumbs: HashMap<String, Arc<RenderImage>>,
+    /// `None` = miniatura non arrivata.
+    thumbs: HashMap<String, Option<Arc<RenderImage>>>,
     /// Già copiati nella raccolta da quando l'editor è aperto.
     saved: HashMap<String, PathBuf>,
     /// In scaricamento.
     busy: HashSet<String>,
     listen: Option<(String, Listen)>,
+    /// Suoni già scaricati per ascoltarli.
+    heard: HashMap<String, Fetched>,
     /// Ultimo suono da ascoltare: vale solo questo quando arriva.
     wanted: Option<String>,
     trash: Vec<Arc<RenderImage>>,
@@ -101,11 +105,12 @@ impl Online {
             search,
             _search_sub: sub,
             results: Results::Idle,
-            turn: 0,
+            turn: next(),
             thumbs: HashMap::new(),
             saved: HashMap::new(),
             busy: HashSet::new(),
             listen: None,
+            heard: HashMap::new(),
             wanted: None,
             trash: Vec::new(),
         }
@@ -115,10 +120,11 @@ impl Online {
     /// resta scritto.
     pub(super) fn clear(&mut self) {
         self.stop_listening();
-        self.turn += 1;
+        self.turn = next();
         self.results = Results::Idle;
-        self.trash.extend(self.thumbs.drain().map(|(_, i)| i));
-        let _ = std::fs::remove_dir_all(tmp_dir());
+        self.trash
+            .extend(self.thumbs.drain().filter_map(|(_, i)| i));
+        self.heard.clear();
     }
 
     pub(super) fn stop_listening(&mut self) {
@@ -140,20 +146,49 @@ impl Online {
     }
 }
 
-/// File scaricati per ascoltarli o per copiarli nella raccolta.
-fn tmp_dir() -> PathBuf {
-    std::env::temp_dir().join("clipping-online")
+/// Numero mai usato prima in questo avvio.
+fn next() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Scarica `f`, se non c'è già. Da chiamare fuori dal thread della finestra.
-fn fetch(f: &Found) -> Result<PathBuf, String> {
-    let path = tmp_dir()
-        .join(&f.id)
-        .join(memes::file_name(&f.title, &f.ext));
-    if !path.exists() {
-        OPENVERSE.download(f, &path).map_err(|e| e.to_string())?;
+/// Cartella dei file di passaggio. La prima volta butta quelle rimaste da
+/// avvii precedenti.
+static TMP: LazyLock<PathBuf> = LazyLock::new(|| {
+    const NAME: &str = "clipping-online-";
+    let tmp = std::env::temp_dir();
+    for old in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+        if old.file_name().to_string_lossy().starts_with(NAME) {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
     }
-    Ok(path)
+    tmp.join(format!("{NAME}{}", std::process::id()))
+});
+
+/// File scaricato, in una cartella tutta sua che sparisce con lui: ascolto e
+/// aggiunta non si pestano i piedi.
+struct Fetched {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Scarica `f`. Da chiamare fuori dal thread della finestra.
+fn fetch(f: &Found) -> Result<Fetched, String> {
+    let dir = TMP.join(next().to_string());
+    let got = Fetched {
+        path: dir.join(memes::file_name(&f.title, &f.ext)),
+        dir,
+    };
+    OPENVERSE
+        .download(f, &got.path)
+        .map_err(|e| e.to_string())?;
+    Ok(got)
 }
 
 fn message(e: &SearchError) -> &'static str {
@@ -213,8 +248,8 @@ impl Root {
     pub(super) fn online_search(&mut self, wait: Duration, cx: &mut Context<Self>) {
         let Some(o) = self.online() else { return };
         o.stop_listening();
-        o.turn += 1;
-        o.trash.extend(o.thumbs.drain().map(|(_, i)| i));
+        o.turn = next();
+        o.trash.extend(o.thumbs.drain().filter_map(|(_, i)| i));
         let (turn, kind) = (o.turn, o.kind);
         let text = o.search.read(cx).text().trim().to_string();
         cx.notify();
@@ -236,7 +271,13 @@ impl Root {
             }
             let found = cx
                 .background_executor()
-                .spawn(async move { OPENVERSE.search(kind, &text) })
+                .spawn(async move {
+                    let found = OPENVERSE.search(kind, &text);
+                    if let Some(why) = OPENVERSE.key_problem() {
+                        crate::log_msg(&format!("openverse, chiave non accettata: {why}"));
+                    }
+                    found
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !still(r) {
@@ -244,10 +285,8 @@ impl Root {
                 }
                 let results = match found {
                     Ok(v) => {
-                        let thumbs: Vec<(String, String)> = v
-                            .iter()
-                            .filter_map(|f| Some((f.id.clone(), f.thumb.clone()?)))
-                            .collect();
+                        let thumbs: Vec<Found> =
+                            v.iter().filter(|f| f.thumb.is_some()).cloned().collect();
                         // Dall'alto in basso, un po' per uno.
                         for n in 0..AT_ONCE.min(thumbs.len()) {
                             let some = thumbs.iter().skip(n).step_by(AT_ONCE).cloned();
@@ -270,33 +309,33 @@ impl Root {
     }
 
     /// Scarica le miniature una dopo l'altra.
-    fn online_thumbs(&self, turn: u64, list: Vec<(String, String)>, cx: &mut Context<Self>) {
+    fn online_thumbs(&self, turn: u64, list: Vec<Found>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            for (id, url) in list {
+            for f in list {
+                let id = f.id.clone();
                 let img = cx
                     .background_executor()
                     .spawn(async move {
-                        let bytes = OPENVERSE.thumb(&url).map_err(|e| e.to_string())?;
-                        read_thumb(&bytes).map_err(|e| format!("{e:#}"))
+                        let read = |url: &str| {
+                            let bytes = OPENVERSE.thumb(url).map_err(|e| e.to_string())?;
+                            read_thumb(&bytes).map_err(|e| format!("{e:#}"))
+                        };
+                        // Openverse non ha tutte le miniature: allora il file.
+                        read(f.thumb.as_deref().unwrap_or(&f.url)).or_else(|_| read(&f.url))
                     })
                     .await;
                 let going = this.update(cx, |r, cx| {
                     let Some(o) = r.online().filter(|o| o.turn == turn) else {
                         return false;
                     };
-                    match img {
-                        Ok(b) => {
-                            let img = RenderImage::new(vec![image::Frame::new(b)]);
-                            o.thumbs.insert(id, Arc::new(img));
-                        }
-                        // Senza miniatura di solito manca anche il file.
+                    let img = match img {
+                        Ok(b) => Some(Arc::new(RenderImage::new(vec![image::Frame::new(b)]))),
                         Err(e) => {
                             crate::log_msg(&format!("openverse, miniatura: {e}"));
-                            if let Results::Done(v) = &mut o.results {
-                                v.retain(|f| f.id != id);
-                            }
+                            None
                         }
-                    }
+                    };
+                    o.thumbs.insert(id, img);
                     cx.notify();
                     true
                 });
@@ -319,6 +358,10 @@ impl Root {
         if playing || loading {
             return;
         }
+        if o.heard.contains_key(&f.id) {
+            self.online_play(f, cx);
+            return;
+        }
         e.preview.pause();
         o.wanted = Some(f.id.clone());
         let f = f.clone();
@@ -336,9 +379,11 @@ impl Root {
                     return;
                 };
                 o.wanted = None;
-                let started = got.and_then(|p| Listen::start(&p).map_err(|e| e.to_string()));
-                match started {
-                    Ok(l) => o.listen = Some((f.id.clone(), l)),
+                match got {
+                    Ok(file) => {
+                        o.heard.insert(f.id.clone(), file);
+                        r.online_play(&f, cx);
+                    }
                     Err(e) => {
                         crate::log_msg(&format!("openverse, ascolto: {e}"));
                         r.show_error(format!("\"{}\" non si scarica. Riprova.", f.title), cx);
@@ -348,6 +393,24 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// Fa sentire un suono già scaricato.
+    fn online_play(&mut self, f: &Found, cx: &mut Context<Self>) {
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
+        let o = &mut e.memes.online;
+        let Some(file) = o.heard.get(&f.id) else {
+            return;
+        };
+        // Nel frattempo l'anteprima può essere ripartita.
+        e.preview.pause();
+        match Listen::start(&file.path) {
+            Ok(l) => o.listen = Some((f.id.clone(), l)),
+            Err(e) => crate::log_msg(&format!("openverse, ascolto: {e}")),
+        }
+        cx.notify();
     }
 
     /// Copia nella raccolta e mette alla testina.
@@ -371,7 +434,7 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let tmp = fetch(&file)?;
-                    memes::add(&tmp, &dir).map_err(|e| e.to_string())
+                    memes::add(&tmp.path, &dir).map_err(|e| e.to_string())
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
@@ -485,7 +548,8 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(o) = this.online() {
                             let search = o.search.clone();
-                            search.update(cx, |t, cx| t.set_text(word, cx));
+                            // Senza avviso: si cerca subito, non a fine scrittura.
+                            search.update(cx, |t, cx| t.replace_text(word, cx));
                         }
                         this.online_search(Duration::ZERO, cx);
                     })),
@@ -593,7 +657,7 @@ impl Root {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(theme::raised())
-                    .children(thumb.cloned().map(|i| {
+                    .children(thumb.cloned().flatten().map(|i| {
                         img(i)
                             .absolute()
                             .top_0()
@@ -603,6 +667,18 @@ impl Root {
                             .rounded(px(8.))
                             .object_fit(ObjectFit::Contain)
                     }))
+                    .when(matches!(thumb, Some(None)), |d| {
+                        d.child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .text_color(theme::muted())
+                                .child("senza anteprima"),
+                        )
+                    })
                     .children(state_mark(o, f).map(|m| {
                         div()
                             .absolute()
