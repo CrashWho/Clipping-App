@@ -1,23 +1,24 @@
-# Aggiornamenti dal server
+# Aggiornamenti da GitHub
 
 ## Come funziona
 
 1. La CI compila su Windows.
 2. Il job `publish` (Linux, separato dalla build) crea `latest.json`
-   (`build`, nome zip, SHA-256), lo firma con Ed25519 e carica via SFTP sul
-   server: prima lo zip, poi firma e manifest con rinomina atomica.
+   (`build`, nome zip, SHA-256), lo firma con Ed25519 e carica tutto nella
+   Release `aggiornamenti` di questo repo: prima lo zip, poi firma e manifest.
 3. L'app scarica `latest.json` + `latest.json.sig`, verifica la firma con la
    chiave pubblica compilata dentro, poi lo zip col suo SHA-256. Firma
-   sbagliata = aggiornamento rifiutato. Chi ruba l'accesso al server o le
-   credenziali di caricamento non può spingere build: serve la chiave privata,
+   sbagliata = aggiornamento rifiutato. Chi riesce a scrivere nella Release
+   non può spingere build: serve la chiave privata,
    che esiste solo nei segreti GitHub.
 
-Sul server, nella cartella servita:
+La Release fa da cartella, `UPDATE_URL` punta lì:
 
 ```
-latest.json
-latest.json.sig
-clipping-win64-<n>.zip   (ultimi 3)
+latest.json, latest-linux.json              stabile (ognuno col suo .sig)
+latest-beta.json, latest-linux-beta.json    Beta (idem)
+clipping-win64-<n>.zip, Clipping-Setup-<n>.exe, file Linux   (ultimi 3 + stabile)
+Clipping-Setup.exe, Clipping-x86_64.AppImage                 link fissi alla stabile
 ```
 
 ## Impostazioni GitHub (Settings → Secrets and variables → Actions)
@@ -27,13 +28,7 @@ clipping-win64-<n>.zip   (ultimi 3)
 | `UPDATE_SIGNING_KEY` | segreto | contenuto di `clipping-update.pem` |
 | `UPDATE_PUBLIC_KEY` | variabile | 64 caratteri hex (vedi sotto) |
 | `UPDATE_NEXT_PUBLIC_KEY` | variabile | di solito vuota: chiave pubblica nuova durante un cambio di chiave |
-| `UPDATE_URL` | variabile | `https://update.vanillacraft.it/` |
-| `UPDATE_SSH_HOST` | segreto | host SSH del server |
-| `UPDATE_SSH_PORT` | segreto | porta SSH (vuoto = 22) |
-| `UPDATE_SSH_USER` | segreto | utente di caricamento |
-| `UPDATE_SSH_DIR` | segreto | cartella sul server |
-| `UPDATE_SSH_KEY` | segreto | chiave privata SSH dell'utente di caricamento |
-| `UPDATE_SSH_KNOWN_HOSTS` | segreto | output di `ssh-keyscan -p <porta> <host>` |
+| `UPDATE_URL` | variabile | `https://github.com/CrashWho/Clipping-App/releases/download/aggiornamenti/` |
 | `ARCH_GPG_KEY` | segreto | facoltativo: chiave GPG del repo pacman ([Linux](linux.md)); senza, il pacchetto Arch non si fa |
 | `FFMPEG_SHA256`, `FFMPEG_LINUX_SHA256` | variabile | facoltative: hash atteso di FFmpeg |
 
@@ -63,8 +58,11 @@ openssl pkey -in clipping-update.pem -pubout -outform DER | tail -c 32 | od -An 
   Beta nello stabile (circa 30 s, nessuna ricompilazione). Nel campo si può
   scrivere il numero di build atteso: se l'ultima Beta è un'altra, si ferma.
 - Ogni build ha anche l'installer `Clipping-Setup-<build>.exe`. La promozione lo copia
-  in `Clipping-Setup.exe`: link fisso da dare, sempre l'ultima stabile.
-- Sul server restano gli ultimi 3 zip e installer, più quelli della build stabile.
+  in `Clipping-Setup.exe`: link fisso da dare, sempre l'ultima stabile:
+  <https://github.com/CrashWho/Clipping-App/releases/download/aggiornamenti/Clipping-Setup.exe>
+- Il repo è pubblico: chi lo trova può scaricare anche le Beta.
+- Non cancellare né rinominare la Release `aggiornamenti`: le app guardano lì.
+- Nella Release restano gli ultimi 3 zip e installer, più quelli della build stabile.
 - La CI parte solo a mano. Numero di build = numero della run + `BUILD_BASE`
   (in `ci.yml`): non abbassarlo, le app rifiutano numeri più bassi del loro.
 
@@ -87,3 +85,15 @@ Limiti: solo Windows e senza installer, quindi dopo la promozione
 `Clipping-Setup.exe` resta quello di prima (chi lo usa si aggiorna da solo) e
 la stabile Linux non cambia. Se intanto parte un'altra run, il numero è già
 usato: va ricompilata col successivo.
+
+## Passaggio dal server a GitHub (una volta sola)
+
+Le app fino alla build 217 guardano solo `update.vanillacraft.it`. L'indirizzo
+è dentro l'exe: per spostarle serve una build ponte, pubblicata ancora sul
+server ma che da lì in poi guarda GitHub.
+
+1. Variabile `UPDATE_URL` = indirizzo della tabella sopra.
+2. Con i workflow vecchi: Actions → **ci**, poi **promuovi a stabile**. È il ponte.
+3. Unire i workflow nuovi. Da qui le build vanno solo su GitHub.
+4. Spegnere il server quando tutti hanno il ponte. Chi lo salta reinstalla da
+   `Clipping-Setup.exe`.

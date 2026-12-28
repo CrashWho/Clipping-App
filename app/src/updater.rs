@@ -38,7 +38,7 @@ fn version_of(build: u32, series: &str, base: u32) -> String {
     }
 }
 
-/// Cartella sul server con `latest.json`, la firma e gli zip. Arriva dalla
+/// Cartella (Release GitHub) con `latest.json`, la firma e gli zip. Arriva dalla
 /// CI (variabile UPDATE_URL del repo).
 const URL: Option<&str> = option_env!("CLIPPING_UPDATE_URL");
 /// Chiave pubblica Ed25519 (hex) che firma i manifest. Arriva dalla CI

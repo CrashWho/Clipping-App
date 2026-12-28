@@ -23,12 +23,12 @@ In `/etc/pacman.conf`, in fondo, **uno** dei due:
 # stabile
 [clipping]
 SigLevel = Required
-Server = https://update.vanillacraft.it/arch
+Server = https://github.com/CrashWho/Clipping-App/releases/download/arch
 
 # build di prova (Beta)
 [clipping-beta]
 SigLevel = Required
-Server = https://update.vanillacraft.it/arch-beta
+Server = https://github.com/CrashWho/Clipping-App/releases/download/arch-beta
 ```
 
 Poi `sudo pacman -Syu clipping`. Il binario è in `/usr/lib/clipping` (con FFmpeg), il comando `clipping` in `/usr/bin`. Disinstallare: `sudo pacman -R clipping` (impostazioni e clip restano).
@@ -38,7 +38,7 @@ Con il pacchetto l'app non si aggiorna da sola: lo fa pacman. Le build arrivano 
 Firma: pacchetti e database sono firmati con GPG (segreto `ARCH_GPG_KEY` nel repo GitHub). Una volta sola, prima del primo `pacman -Syu`, si fida della chiave:
 
 ```sh
-curl -O https://update.vanillacraft.it/arch/clipping.asc
+curl -O https://github.com/CrashWho/Clipping-App/releases/download/arch/clipping.asc
 sudo pacman-key --add clipping.asc
 sudo pacman-key --lsign-key <IMPRONTA>
 ```

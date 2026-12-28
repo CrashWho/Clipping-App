@@ -1,6 +1,6 @@
-//! Aggiornamenti automatici dal server dell'utente.
+//! Aggiornamenti automatici dalla Release `aggiornamenti` di GitHub.
 //!
-//! La CI pubblica in una cartella servita via HTTPS:
+//! La CI pubblica lì (basta una cartella qualsiasi servita via HTTPS):
 //! - `latest.json`: `{"build": n, "file": "clipping-win64-<n>.zip", "sha256": "..."}`
 //! - `latest.json.sig`: firma Ed25519 (hex, 128 caratteri) dei byte esatti
 //!   di `latest.json`, fatta con la chiave privata che sta solo nei segreti
@@ -10,7 +10,7 @@
 //! L'app scarica manifest e firma, rifiuta tutto se la firma non torna con la
 //! chiave pubblica compilata nell'exe, poi scarica lo zip e ne controlla lo
 //! SHA-256 (che, essendo nel manifest firmato, è firmato anch'esso). Chi
-//! prende il controllo del server o delle credenziali di pubblicazione non
+//! riesce a scrivere in quella cartella o ruba le credenziali di pubblicazione non
 //! può quindi spingere un aggiornamento: gli serve la chiave privata.
 //! Lo zip si estrae in una cartella a parte e al riavvio sostituisce i file:
 //! quelli vecchi diventano `*.old` e si cancellano all'avvio successivo.
@@ -333,9 +333,12 @@ pub fn download_delta(rel: &Release, seed: &Path, dir: &Path) -> Result<(PathBuf
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
     let out = staged.join("Clipping.AppImage");
+    // Dal secondo pezzo si va dritti all'indirizzo finale: GitHub rinvia
+    // a un altro host, inutile rifare il rinvio ogni volta.
+    let mut url = app_url.clone();
     let got = crate::zsync::rebuild(&ctl, seed, &out, |s, e| {
         let resp = a
-            .get(app_url)
+            .get(&url)
             .set("Range", &format!("bytes={s}-{}", e - 1))
             .call()
             .map_err(io::Error::other)?;
@@ -343,6 +346,7 @@ pub fn download_delta(rel: &Release, seed: &Path, dir: &Path) -> Result<(PathBuf
         if resp.status() != 206 {
             return Err(io::Error::other("il server non accetta Range"));
         }
+        url = resp.get_url().to_string();
         let mut buf = Vec::with_capacity((e - s) as usize);
         resp.into_reader().take(e - s + 1).read_to_end(&mut buf)?;
         Ok(buf)
@@ -494,6 +498,108 @@ mod tests {
             "file non nostri restano"
         );
         assert!(install.join("clipping.exe").exists());
+    }
+
+    /// Server HTTP minimo: `/r/<nome>` rinvia a `/f/<nome>`, che dà il file
+    /// (anche a pezzi). Restituisce la base e le richieste ricevute.
+    fn redirecting_server(
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (b, seen) = (base.clone(), log.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut lines = BufReader::new(s.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                let mut range = None;
+                for h in lines.map(|h| h.unwrap()).take_while(|h| !h.is_empty()) {
+                    if let Some(r) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, z) = r.split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap(), z.parse::<usize>().unwrap()));
+                    }
+                }
+                seen.lock().unwrap().push(path.clone());
+                if let Some(name) = path.strip_prefix("/r/") {
+                    write!(s, "HTTP/1.1 302 Found\r\nLocation: {b}/f/{name}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                let body = &files
+                    .iter()
+                    .find(|f| path == format!("/f/{}", f.0))
+                    .unwrap()
+                    .1;
+                let (status, body) = match range {
+                    Some((a, z)) => ("206 Partial Content", &body[a..=z]),
+                    None => ("200 OK", &body[..]),
+                };
+                write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                s.write_all(body).unwrap();
+            }
+        });
+        (base, log)
+    }
+
+    fn sha(data: &[u8]) -> String {
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Gli asset di una Release GitHub arrivano sempre con un rinvio.
+    #[test]
+    fn downloads_follow_redirects() {
+        let d = tmp("redirect");
+        let mut zip = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(io::Cursor::new(&mut zip));
+            w.start_file("clipping.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"exe").unwrap();
+            w.finish().unwrap();
+        }
+        // AppImage nuova: due pezzi lontani cambiati.
+        let old: Vec<u8> = (0..400_000u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        let mut new = old.clone();
+        new[10_000..10_100].fill(1);
+        new[1_000_000..1_000_100].fill(2);
+        let seed = d.join("seed");
+        fs::write(&seed, &old).unwrap();
+        let (base, log) = redirecting_server(vec![
+            ("z.zip", zip.clone()),
+            ("a", new.clone()),
+            ("a.zsync", crate::zsync::make_control(&new, 2048, "a")),
+        ]);
+        let rel = Release {
+            build: 2,
+            zip_url: format!("{base}/r/z.zip"),
+            sha256: sha(&zip),
+            appimage: Some((format!("{base}/r/a"), sha(&new))),
+            zsync_url: Some(format!("{base}/r/a.zsync")),
+        };
+        let staged = download(&rel, &d).unwrap();
+        assert_eq!(fs::read(staged.join("clipping.exe")).unwrap(), b"exe");
+
+        let (staged, got) = download_delta(&rel, &seed, &d).unwrap();
+        assert_eq!(fs::read(staged.join("Clipping.AppImage")).unwrap(), new);
+        assert!(got < 100_000, "scaricati {got} byte");
+        let log = log.lock().unwrap();
+        let count = |p: &str| log.iter().filter(|x| *x == p).count();
+        // Più pezzi, un rinvio solo.
+        assert_eq!(count("/r/a"), 1);
+        assert!(count("/f/a") >= 2);
     }
 
     #[test]
