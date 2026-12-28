@@ -6,7 +6,7 @@ pkgver=${CLIPPING_PKGVER:-0}
 pkgrel=1
 pkgdesc="Salva gli ultimi momenti di gioco con un tasto, con editor integrato"
 arch=('x86_64')
-url="https://update.vanillacraft.it"
+url="https://github.com/CrashWho/Clipping-App"
 license=('LicenseRef-proprietary')
 # Le librerie FFmpeg (LGPL) sono dentro il pacchetto, in /usr/lib/clipping:
 # la versione è quella con cui l'app è stata compilata e provata.

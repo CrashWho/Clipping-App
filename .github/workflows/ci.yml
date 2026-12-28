@@ -7,7 +7,7 @@ on:
   #
   # Campo `sessione`: numero di una build Windows già compilata fuori da
   # GitHub, caricata nel ramo `sessione-<n>`. Con quello non si compila
-  # niente: solo firma e pubblicazione in Beta (circa 1 minuto Linux).
+  # niente: solo firma e caricamento in Beta (circa 1 minuto Linux).
   workflow_dispatch:
     inputs:
       sessione:
@@ -16,7 +16,7 @@ on:
         default: ""
 
 # Un avvio nuovo sullo stesso branch annulla la run vecchia (minuti risparmiati).
-# Sul branch principale no: la run in corso potrebbe pubblicare sul server.
+# Sul branch principale no: la run in corso potrebbe pubblicare.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -34,6 +34,8 @@ env:
   # accettano solo numeri di build più alti del loro (repo vecchio: 154).
   # Build = numero della run + BUILD_BASE. Non abbassarlo mai.
   BUILD_BASE: 200
+  # Release da cui le app si aggiornano (UPDATE_URL finisce con questo nome).
+  RELEASE: aggiornamenti
 
 jobs:
   # Linux: test di tutto il workspace, AppImage e zip per l'aggiornamento.
@@ -314,8 +316,8 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.ref == env.MAIN_REF && 90 || 1 }}
 
-  # Pubblicazione separata dalla build: i segreti di firma e del server
-  # esistono solo qui, mai nel job che compila codice e dipendenze.
+  # Pubblicazione separata dalla build: il segreto di firma e il permesso di
+  # scrivere esistono solo qui, mai nel job che compila codice e dipendenze.
   # Con `sessione` il job windows è saltato e lo zip arriva dal ramo `sessione-<n>`.
   publish:
     needs: windows
@@ -324,7 +326,7 @@ jobs:
       (needs.windows.result == 'success' || (inputs.sessione != '' && needs.windows.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Solo qui e in publish-linux, che non compilano niente: creare la Release.
+    # Solo qui e in publish-linux, che non compilano niente: scrivere nella Release.
     permissions:
       contents: write
     steps:
@@ -396,17 +398,14 @@ jobs:
           # Ogni build va nel canale Beta; nello stabile (latest.json) solo
           # quelle promosse col workflow "promuovi".
           printf '{"build":%s,"file":"%s","sha256":"%s"}' "$n" "$zip" "$sha" > latest-beta.json
-          # Solo la chiave privata è 600: i file pubblicati devono restare 644,
-          # sftp porta i permessi locali sul server e nginx darebbe 403.
           (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/k.pem")
           hex() { od -An -v -tx1 | tr -d ' \n'; }
           openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in latest-beta.json | hex > latest-beta.json.sig
           pub=$(openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -outform DER | tail -c 32 | hex)
           rm -f "$RUNNER_TEMP/k.pem"
-          chmod 644 latest-beta.json latest-beta.json.sig "$zip"
           # Le build compilate fuori da GitHub non hanno l'installer.
           setup="Clipping-Setup-$n.exe"
-          if [ -f "$setup" ]; then chmod 644 "$setup"; else setup=""; fi
+          [ -f "$setup" ] || setup=""
           # La chiave del segreto deve essere quella compilata nell'app.
           if [ "$pub" != "$(echo "$PUB" | tr 'A-F' 'a-f')" ]; then
             echo "::error::UPDATE_SIGNING_KEY non corrisponde a UPDATE_PUBLIC_KEY ($pub)"; exit 1
@@ -414,9 +413,10 @@ jobs:
           cat latest-beta.json; echo
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
           echo "setup=$setup" >> "$GITHUB_OUTPUT"
-      # File grossi nella Release `build-<n>` di questo repo (prerelease = Beta;
-      # "promuovi" la segna come ultima). Windows e Linux usano la stessa: la
-      # crea chi arriva prima.
+      # Tutto nella Release `aggiornamenti`, usata come una cartella: UPDATE_URL
+      # punta lì. Prima i file grossi, poi firma e manifest: l'app non vede mai
+      # un manifest che punta a uno zip non ancora caricato. Fra il vecchio e il
+      # nuovo manifest c'è un attimo vuoto: l'app riprova al controllo dopo.
       - name: Release GitHub
         if: steps.sign.outputs.zip != ''
         shell: bash
@@ -426,53 +426,19 @@ jobs:
           FILES: ${{ steps.sign.outputs.zip }} ${{ steps.sign.outputs.setup }}
         run: |
           set -euo pipefail
-          tag="build-$CLIPPING_BUILD"
-          gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Build $CLIPPING_BUILD" --notes "" \
-            || gh release view "$tag" >/dev/null
-          gh release upload "$tag" $FILES --clobber
-      # Sul server solo manifest e firma, via SFTP: segreti UPDATE_SSH_HOST,
-      # UPDATE_SSH_PORT, UPDATE_SSH_USER, UPDATE_SSH_DIR,
-      # UPDATE_SSH_KEY (chiave privata di un utente che può scrivere solo lì) e
-      # UPDATE_SSH_KNOWN_HOSTS (riga di ssh-keyscan del server). Le app
-      # chiedono lo zip al server, che rinvia a GitHub: prima si controlla che
-      # arrivi il file giusto, poi si pubblica il manifest (rinomina atomica).
-      - name: Manifest sul server
-        if: steps.sign.outputs.zip != ''
-        shell: bash
-        env:
-          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
-          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
-          HOST: ${{ secrets.UPDATE_SSH_HOST }}
-          PORT: ${{ secrets.UPDATE_SSH_PORT }}
-          USER_: ${{ secrets.UPDATE_SSH_USER }}
-          DIR: ${{ secrets.UPDATE_SSH_DIR }}
-          URL: ${{ vars.UPDATE_URL }}
-          FILES: ${{ steps.sign.outputs.zip }}
-        run: |
-          set -euo pipefail
-          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
-          for f in $FILES; do
-            want=$(sha256sum "$f" | cut -d' ' -f1)
-            got=$(curl -fsSL --retry 3 --max-time 180 "${URL%/}/$f" | sha256sum | cut -d' ' -f1) || true
-            if [ "$got" != "$want" ]; then
-              echo "::error::${URL%/}/$f non porta al file su GitHub: manca il rinvio nginx (docs/aggiornamenti.md)? Manifest non pubblicato"; exit 1
-            fi
-          done
-          umask 077
-          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
-          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
-          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
-          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          put latest-beta.json.sig latest-beta.json.sig.tmp
-          put latest-beta.json latest-beta.json.tmp
-          chmod 644 latest-beta.json.sig.tmp
-          chmod 644 latest-beta.json.tmp
-          rename latest-beta.json.sig.tmp latest-beta.json.sig
-          rename latest-beta.json.tmp latest-beta.json
-          EOF
-          rm -f "$RUNNER_TEMP/id"
+          gh release view "$RELEASE" >/dev/null 2>&1 \
+            || gh release create "$RELEASE" --target "$GITHUB_SHA" --title "Clipping" \
+                 --notes "Installer Windows: Clipping-Setup.exe. Linux: Clipping-x86_64.AppImage. Gli altri file servono agli aggiornamenti automatici." \
+            || gh release view "$RELEASE" >/dev/null
+          gh release upload "$RELEASE" $FILES --clobber
+          gh release upload "$RELEASE" latest-beta.json.sig latest-beta.json --clobber
+          # Restano gli ultimi 3 zip e installer, più quelli della build stabile.
+          sb=$(gh release download "$RELEASE" -p latest.json -O - 2>/dev/null | grep -oE '"build":[0-9]+' | grep -oE '[0-9]+' || echo none)
+          list=$(gh release view "$RELEASE" --json assets --jq '.assets[].name')
+          { grep -E '^clipping-win64-[0-9]+\.zip$' <<< "$list" | sort -t- -k3 -n | head -n -3 || true
+            grep -E '^Clipping-Setup-[0-9]+\.exe$' <<< "$list" | sort -t- -k3 -n | head -n -3 || true; } \
+            | { grep -vxF -e "clipping-win64-$sb.zip" -e "Clipping-Setup-$sb.exe" || true; } \
+            | while read -r f; do gh release delete-asset "$RELEASE" "$f" -y </dev/null || true; done
 
   # Come `publish`, per Linux: manifest firmato `latest-linux-beta.json`,
   # zip dell'aggiornamento e AppImage. Separato: un errore Linux non ferma
@@ -527,7 +493,6 @@ jobs:
           openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in latest-linux-beta.json | hex > latest-linux-beta.json.sig
           pub=$(openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -outform DER | tail -c 32 | hex)
           rm -f "$RUNNER_TEMP/k.pem"
-          chmod 644 latest-linux-beta.json latest-linux-beta.json.sig "$zip" "$app" "$app.zsync"
           if [ "$pub" != "$(echo "$PUB" | tr 'A-F' 'a-f')" ]; then
             echo "::error::UPDATE_SIGNING_KEY non corrisponde a UPDATE_PUBLIC_KEY ($pub)"; exit 1
           fi
@@ -543,96 +508,36 @@ jobs:
           FILES: ${{ steps.sign.outputs.zip }} ${{ steps.sign.outputs.app }} ${{ steps.sign.outputs.app }}.zsync
         run: |
           set -euo pipefail
-          tag="build-$CLIPPING_BUILD"
-          gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Build $CLIPPING_BUILD" --notes "" \
-            || gh release view "$tag" >/dev/null
-          gh release upload "$tag" $FILES --clobber
-      - name: Manifest sul server
-        if: steps.sign.outputs.zip != ''
-        shell: bash
-        env:
-          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
-          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
-          HOST: ${{ secrets.UPDATE_SSH_HOST }}
-          PORT: ${{ secrets.UPDATE_SSH_PORT }}
-          USER_: ${{ secrets.UPDATE_SSH_USER }}
-          DIR: ${{ secrets.UPDATE_SSH_DIR }}
-          URL: ${{ vars.UPDATE_URL }}
-          FILES: ${{ steps.sign.outputs.zip }} ${{ steps.sign.outputs.app }} ${{ steps.sign.outputs.app }}.zsync
-        run: |
-          set -euo pipefail
-          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
-          for f in $FILES; do
-            want=$(sha256sum "$f" | cut -d' ' -f1)
-            got=$(curl -fsSL --retry 3 --max-time 180 "${URL%/}/$f" | sha256sum | cut -d' ' -f1) || true
-            if [ "$got" != "$want" ]; then
-              echo "::error::${URL%/}/$f non porta al file su GitHub: manca il rinvio nginx (docs/aggiornamenti.md)? Manifest non pubblicato"; exit 1
-            fi
-          done
-          umask 077
-          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
-          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
-          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
-          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          put latest-linux-beta.json.sig latest-linux-beta.json.sig.tmp
-          put latest-linux-beta.json latest-linux-beta.json.tmp
-          chmod 644 latest-linux-beta.json.sig.tmp
-          chmod 644 latest-linux-beta.json.tmp
-          rename latest-linux-beta.json.sig.tmp latest-linux-beta.json.sig
-          rename latest-linux-beta.json.tmp latest-linux-beta.json
-          EOF
-          rm -f "$RUNNER_TEMP/id"
+          gh release view "$RELEASE" >/dev/null 2>&1 \
+            || gh release create "$RELEASE" --target "$GITHUB_SHA" --title "Clipping" \
+                 --notes "Installer Windows: Clipping-Setup.exe. Linux: Clipping-x86_64.AppImage. Gli altri file servono agli aggiornamenti automatici." \
+            || gh release view "$RELEASE" >/dev/null
+          gh release upload "$RELEASE" $FILES --clobber
+          gh release upload "$RELEASE" latest-linux-beta.json.sig latest-linux-beta.json --clobber
+          # Restano gli ultimi 3 zip e AppImage, più quelli della build stabile.
+          sb=$(gh release download "$RELEASE" -p latest-linux.json -O - 2>/dev/null | grep -oE '"build":[0-9]+' | grep -oE '[0-9]+' || echo none)
+          list=$(gh release view "$RELEASE" --json assets --jq '.assets[].name')
+          { grep -E '^clipping-linux64-[0-9]+\.zip$' <<< "$list" | sort -t- -k3 -n | head -n -3 || true
+            grep -E '^Clipping-[0-9]+-x86_64\.AppImage$' <<< "$list" | sort -t- -k2 -n | head -n -3 || true
+            grep -E '^Clipping-[0-9]+-x86_64\.AppImage\.zsync$' <<< "$list" | sort -t- -k2 -n | head -n -3 || true; } \
+            | { grep -vxF -e "clipping-linux64-$sb.zip" -e "Clipping-$sb-x86_64.AppImage" -e "Clipping-$sb-x86_64.AppImage.zsync" || true; } \
+            | while read -r f; do gh release delete-asset "$RELEASE" "$f" -y </dev/null || true; done
 
-      # Repo pacman Beta: $DIR/arch-beta (database clipping-beta). Restano
-      # solo il pacchetto nuovo e quello della build stabile (promuovi lo
-      # collega in $DIR/arch).
-      - name: Repo pacman sul server
+      # Repo pacman Beta: Release `arch-beta`, usata come cartella (database
+      # clipping-beta). Prima i pacchetti, poi i database che li nominano.
+      - name: Repo pacman
         if: steps.sign.outputs.zip != '' && env.ARCH == 'true'
         shell: bash
         env:
-          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
-          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
-          HOST: ${{ secrets.UPDATE_SSH_HOST }}
-          PORT: ${{ secrets.UPDATE_SSH_PORT }}
-          USER_: ${{ secrets.UPDATE_SSH_USER }}
-          DIR: ${{ secrets.UPDATE_SSH_DIR }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "server non configurato: salto"; exit 0; fi
-          umask 077
-          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
-          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
-          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
           cd arch-repo
-          chmod 644 *
-          pkgs=$(ls clipping-*.pkg.tar.zst*)
-          {
-            echo "-mkdir $DIR/arch-beta"
-            echo "cd $DIR/arch-beta"
-            # Prima i pacchetti, poi i database che li nominano.
-            for f in $pkgs; do echo "put $f $f.tmp"; echo "chmod 644 $f.tmp"; echo "rename $f.tmp $f"; done
-            for f in $(ls clipping-beta.*); do echo "put $f $f.tmp"; echo "chmod 644 $f.tmp"; echo "-rm $f"; echo "rename $f.tmp $f"; done
-            if [ -f clipping.asc ]; then
-              for d in arch-beta arch; do
-                echo "-mkdir $DIR/$d"; echo "put clipping.asc $DIR/$d/clipping.asc.tmp"; echo "chmod 644 $DIR/$d/clipping.asc.tmp"
-                echo "-rm $DIR/$d/clipping.asc"; echo "rename $DIR/$d/clipping.asc.tmp $DIR/$d/clipping.asc"
-              done
-            fi
-          } | sftp "${opts[@]}" -b - "$USER_@$HOST"
-          pkg=$(ls clipping-*.pkg.tar.zst)
-          keep=none
-          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch" > "$RUNNER_TEMP/stable.txt" 2>/dev/null; then
-            keep=$(grep -oE 'clipping-[0-9.]+-[0-9]+-x86_64\.pkg\.tar\.zst$' "$RUNNER_TEMP/stable.txt" | head -n1 || echo none)
-          fi
-          list=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch-beta")
-          old=$(echo "$list" | grep -oE 'clipping-[0-9.]+-[0-9]+-x86_64\.pkg\.tar\.zst(\.sig)?$' \
-                | grep -vxF -e "$pkg" -e "$pkg.sig" -e "$keep" -e "$keep.sig" || true)
-          if [ -n "$old" ]; then
-            printf -- "-rm $DIR/arch-beta/%s\n" $old | sftp "${opts[@]}" -b - "$USER_@$HOST" || true
-          fi
-          rm -f "$RUNNER_TEMP/id"
+          gh release view arch-beta >/dev/null 2>&1 \
+            || gh release create arch-beta --target "$GITHUB_SHA" --prerelease --title "Repo pacman Beta" --notes ""
+          gh release upload arch-beta clipping-*.pkg.tar.zst* --clobber
+          gh release upload arch-beta $(ls clipping-beta.* clipping.asc 2>/dev/null) --clobber
 
   # Spazio Actions: dopo una build del branch principale restano solo gli
   # artifact di questa run (l'ultima build). Le build dei branch scadono da sole

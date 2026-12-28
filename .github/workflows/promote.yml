@@ -1,10 +1,10 @@
 name: promuovi a stabile
 
 # Rende stabile (latest.json, quello che ricevono tutti) l'ultima build del
-# canale Beta. Non ricompila niente: copia sul server manifest e firma Beta,
-# già firmati dalla CI, e segna la Release `build-<n>` come ultima. I link
-# fissi Clipping-Setup.exe e Clipping-x86_64.AppImage portano lì (rinvio nginx,
-# docs/aggiornamenti.md). Si avvia a mano da Actions → "promuovi a stabile".
+# canale Beta. Non ricompila niente: nella Release `aggiornamenti` copia
+# manifest e firma Beta, già firmati dalla CI, e aggiorna i link fissi
+# Clipping-Setup.exe e Clipping-x86_64.AppImage. Si avvia a mano da
+# Actions → "promuovi a stabile".
 on:
   workflow_dispatch:
     inputs:
@@ -19,154 +19,64 @@ permissions:
 jobs:
   promote:
     runs-on: ubuntu-latest
-    # Una connessione SFTP piantata non deve tenere il job fermo per ore.
     timeout-minutes: 10
     steps:
       - name: Copia Beta → stabile
         shell: bash
         env:
-          SSH_KEY: ${{ secrets.UPDATE_SSH_KEY }}
-          KNOWN: ${{ secrets.UPDATE_SSH_KNOWN_HOSTS }}
-          HOST: ${{ secrets.UPDATE_SSH_HOST }}
-          PORT: ${{ secrets.UPDATE_SSH_PORT }}
-          USER_: ${{ secrets.UPDATE_SSH_USER }}
-          DIR: ${{ secrets.UPDATE_SSH_DIR }}
-          WANT: ${{ inputs.build }}
-          URL: ${{ vars.UPDATE_URL }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE: aggiornamenti
+          WANT: ${{ inputs.build }}
         run: |
           set -euo pipefail
-          if [ -z "$SSH_KEY" ] || [ -z "$HOST" ]; then echo "::error::server non configurato"; exit 1; fi
-          umask 077
-          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/id"
-          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/known_hosts"
-          opts=(-i "$RUNNER_TEMP/id" -P "${PORT:-22}" -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes \
-                -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-          cd "$RUNNER_TEMP"
-          # Repo pacman: link fisso ($2) a un file già sul server ($1). Prima prova un hard
-          # link lato server (niente trasferimento); se il server non lo
-          # permette, scarica e ricarica come prima.
-          fisso() {
-            if sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          -rm $2.tmp
-          ln $1 $2.tmp
-          rename $2.tmp $2
-          EOF
-            then return 0; fi
-            echo "::warning::hard link non riuscito, copio $1 col download"
-            sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/$1 copia.bin"
-            chmod 644 copia.bin
-            sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          put copia.bin $2.tmp
-          chmod 644 $2.tmp
-          rename $2.tmp $2
-          EOF
-            rm -f copia.bin
-          }
-          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          get $DIR/latest-beta.json beta.json
-          get $DIR/latest-beta.json.sig beta.json.sig
-          EOF
-          cat beta.json; echo
-          build=$(grep -oE '"build":[0-9]+' beta.json | grep -oE '[0-9]+')
-          zip=$(grep -oE 'clipping-win64-[0-9]+\.zip' beta.json)
+          mkdir -p "$RUNNER_TEMP/p"; cd "$RUNNER_TEMP/p"
+          get() { gh release download "$RELEASE" -p "$1" -O "$2" --clobber; }
+          put() { gh release upload "$RELEASE" "$@" --clobber; }
+          list=$(gh release view "$RELEASE" --json assets --jq '.assets[].name')
+          has() { grep -qxF "$1" <<< "$list"; }
+          get latest-beta.json latest.json
+          get latest-beta.json.sig latest.json.sig
+          cat latest.json; echo
+          build=$(grep -oE '"build":[0-9]+' latest.json | grep -oE '[0-9]+')
           if [ -n "$WANT" ] && [ "$WANT" != "$build" ]; then
             echo "::error::l'ultima Beta è la build $build, non la $WANT"; exit 1
           fi
-          tag="build-$build"
-          assets=$(gh release view "$tag" --json assets --jq '.assets[].name' || true)
-          if ! grep -qxF "$zip" <<< "$assets"; then
-            echo "::error::$zip non è nella Release $tag su GitHub: serve prima una Beta nuova"; exit 1
-          fi
-          lbuild=none
-          if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json lbeta.json" >/dev/null 2>&1 \
-             && sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/latest-linux-beta.json.sig lbeta.json.sig" >/dev/null 2>&1; then
-            lbuild=$(grep -oE '"build":[0-9]+' lbeta.json | grep -oE '[0-9]+' || echo none)
-          fi
-          # Nomi fissi ($2) nella Release: il file di questa build ($1) o, se
-          # non c'è, quello stabile di adesso, così il link non si rompe.
-          asset_fisso() {
-            if grep -qxF "$1" <<< "$assets"; then
-              gh release download "$tag" -p "$1" -O "$2" --clobber
-            else
-              echo "::warning::la build $build non ha $1: $2 resta com'era"
-              curl -fsSL --retry 3 -o "$2" "${URL%/}/$2"
-            fi
-            gh release upload "$tag" "$2" --clobber
-          }
-          asset_fisso "Clipping-Setup-$build.exe" Clipping-Setup.exe
-          asset_fisso "Clipping-$build-x86_64.AppImage" Clipping-x86_64.AppImage
-          chmod 644 beta.json beta.json.sig
-          sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          put beta.json.sig latest.json.sig.tmp
-          put beta.json latest.json.tmp
-          chmod 644 latest.json.sig.tmp
-          chmod 644 latest.json.tmp
-          rename latest.json.sig.tmp latest.json.sig
-          rename latest.json.tmp latest.json
-          EOF
-          gh release edit "$tag" --prerelease=false --latest
-          # Linux: stessa build, se c'è (manifest `latest-linux-beta.json`).
-          if [ "$lbuild" != none ]; then
-            if [ "$lbuild" = "$build" ]; then
-              chmod 644 lbeta.json lbeta.json.sig
-              sftp "${opts[@]}" -b - "$USER_@$HOST" <<EOF
-          cd $DIR
-          put lbeta.json.sig latest-linux.json.sig.tmp
-          put lbeta.json latest-linux.json.tmp
-          chmod 644 latest-linux.json.sig.tmp
-          chmod 644 latest-linux.json.tmp
-          rename latest-linux.json.sig.tmp latest-linux.json.sig
-          rename latest-linux.json.tmp latest-linux.json
-          EOF
-              # Repo pacman stabile ($DIR/arch, database clipping): link al
-              # pacchetto Beta della stessa build e al suo database.
-              if sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "get $DIR/arch-beta/clipping-beta.db adb.tar.gz" >/dev/null 2>&1; then
-                pkg="$(tar tzf adb.tar.gz | grep -oE '^clipping-[0-9.]+-[0-9]+' | head -n1)-x86_64.pkg.tar.zst"
-                sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "-mkdir $DIR/arch" >/dev/null
-                fisso "arch-beta/$pkg" "arch/$pkg"
-                fisso arch-beta/clipping-beta.db arch/clipping.db
-                fisso arch-beta/clipping-beta.files arch/clipping.files
-                list=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch-beta")
-                for f in "$pkg.sig" clipping-beta.db.sig clipping-beta.files.sig; do
-                  if echo "$list" | grep -qE "(^|/)$f\$"; then fisso "arch-beta/$f" "arch/${f/clipping-beta/clipping}"; fi
-                done
-                # Nel repo stabile resta solo il pacchetto nuovo.
-                old=$(sftp "${opts[@]}" -b - "$USER_@$HOST" <<< "ls -1 $DIR/arch" \
-                      | grep -oE 'clipping-[0-9.]+-[0-9]+-x86_64\.pkg\.tar\.zst(\.sig)?$' | grep -vxF -e "$pkg" -e "$pkg.sig" || true)
-                if [ -n "$old" ]; then
-                  printf -- "-rm $DIR/arch/%s\n" $old | sftp "${opts[@]}" -b - "$USER_@$HOST" || true
-                fi
-                echo "Arch: $pkg stabile" >> "$GITHUB_STEP_SUMMARY"
-              else
-                echo "::warning::nessun repo pacman Beta sul server"
-              fi
-              echo "Linux: build $build stabile" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "::warning::Linux Beta è la build $lbuild, non la $build: Linux resta com'era"
-            fi
+          has "clipping-win64-$build.zip" || { echo "::error::manca clipping-win64-$build.zip nella Release"; exit 1; }
+          put latest.json.sig latest.json
+          # Link fisso all'installer della build stabile.
+          if has "Clipping-Setup-$build.exe"; then
+            get "Clipping-Setup-$build.exe" Clipping-Setup.exe
+            put Clipping-Setup.exe
           else
-            echo "::warning::nessuna build Linux sul server"
+            echo "::warning::la build $build non ha l'installer: Clipping-Setup.exe resta com'era"
           fi
-          # File grossi rimasti sul server da prima delle Release: nginx li
-          # darebbe al posto di quelli su GitHub. Quelli Linux solo se anche la
-          # stabile Linux è ormai su GitHub.
-          {
-            echo "cd $DIR"
-            echo "-rm clipping-win64-*.zip"
-            echo "-rm Clipping-Setup*.exe"
-            if [ "$lbuild" = "$build" ]; then
-              echo "-rm clipping-linux64-*.zip"
-              echo "-rm Clipping-*x86_64.AppImage*"
+          # Linux: stessa build, se c'è (manifest `latest-linux-beta.json`).
+          lbuild=none
+          if has latest-linux-beta.json; then
+            get latest-linux-beta.json latest-linux.json
+            get latest-linux-beta.json.sig latest-linux.json.sig
+            lbuild=$(grep -oE '"build":[0-9]+' latest-linux.json | grep -oE '[0-9]+')
+          fi
+          if [ "$lbuild" = "$build" ]; then
+            put latest-linux.json.sig latest-linux.json
+            get "Clipping-$build-x86_64.AppImage" Clipping-x86_64.AppImage
+            put Clipping-x86_64.AppImage
+            # Repo pacman stabile: Release `arch`, stessi file della Beta col
+            # database rinominato (clipping-beta.* → clipping.*).
+            if gh release download arch-beta -D arch -p 'clipping-beta.*' -p clipping.asc 2>/dev/null; then
+              pkg="$(tar tzf arch/clipping-beta.db | grep -oE '^clipping-[0-9.]+-[0-9]+' | head -n1)-x86_64.pkg.tar.zst"
+              gh release download arch-beta -D arch -p "$pkg*"
+              cd arch
+              for f in clipping-beta.*; do mv "$f" "${f/clipping-beta/clipping}"; done
+              gh release view arch >/dev/null 2>&1 \
+                || gh release create arch --target "$GITHUB_SHA" --prerelease --title "Repo pacman" --notes ""
+              gh release upload arch "$pkg"* --clobber
+              gh release upload arch clipping.* --clobber
+              echo "Arch: $pkg stabile" >> "$GITHUB_STEP_SUMMARY"
             fi
-          } | sftp "${opts[@]}" -b - "$USER_@$HOST" >/dev/null 2>&1 || true
-          rm -f "$RUNNER_TEMP/id"
-          for f in "$zip" Clipping-Setup.exe Clipping-x86_64.AppImage; do
-            curl -fsSIL --retry 3 -o /dev/null "${URL%/}/$f" \
-              || { echo "::error::${URL%/}/$f non risponde: controllare il rinvio nginx (docs/aggiornamenti.md)"; exit 1; }
-          done
+            echo "Linux: build $build stabile" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Linux Beta è la build $lbuild, non la $build: Linux resta com'era"
+          fi
           echo "### Build $build ora stabile" >> "$GITHUB_STEP_SUMMARY"

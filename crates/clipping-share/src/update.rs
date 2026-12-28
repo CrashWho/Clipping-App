@@ -1,16 +1,16 @@
-//! Aggiornamenti automatici dal server dell'utente.
+//! Aggiornamenti automatici dalla Release `aggiornamenti` di GitHub.
 //!
-//! La CI pubblica in una cartella servita via HTTPS:
+//! La CI pubblica lì (basta una cartella qualsiasi servita via HTTPS):
 //! - `latest.json`: `{"build": n, "file": "clipping-win64-<n>.zip", "sha256": "..."}`
 //! - `latest.json.sig`: firma Ed25519 (hex, 128 caratteri) dei byte esatti
 //!   di `latest.json`, fatta con la chiave privata che sta solo nei segreti
 //!   della CI.
-//! - lo zip portable: sta nelle Release di GitHub, il server ci rinvia (302).
+//! - lo zip portable.
 //!
 //! L'app scarica manifest e firma, rifiuta tutto se la firma non torna con la
 //! chiave pubblica compilata nell'exe, poi scarica lo zip e ne controlla lo
 //! SHA-256 (che, essendo nel manifest firmato, è firmato anch'esso). Chi
-//! prende il controllo del server o delle credenziali di pubblicazione non
+//! riesce a scrivere in quella cartella o ruba le credenziali di pubblicazione non
 //! può quindi spingere un aggiornamento: gli serve la chiave privata.
 //! Lo zip si estrae in una cartella a parte e al riavvio sostituisce i file:
 //! quelli vecchi diventano `*.old` e si cancellano all'avvio successivo.
@@ -333,8 +333,8 @@ pub fn download_delta(rel: &Release, seed: &Path, dir: &Path) -> Result<(PathBuf
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
     let out = staged.join("Clipping.AppImage");
-    // Dal secondo pezzo si va dritti all'indirizzo finale: il server rinvia
-    // a GitHub, inutile rifare i rinvii ogni volta.
+    // Dal secondo pezzo si va dritti all'indirizzo finale: GitHub rinvia
+    // a un altro host, inutile rifare il rinvio ogni volta.
     let mut url = app_url.clone();
     let got = crate::zsync::rebuild(&ctl, seed, &out, |s, e| {
         let resp = a
@@ -556,7 +556,7 @@ mod tests {
             .collect()
     }
 
-    /// I file grossi stanno su GitHub: il server risponde con un rinvio.
+    /// Gli asset di una Release GitHub arrivano sempre con un rinvio.
     #[test]
     fn downloads_follow_redirects() {
         let d = tmp("redirect");
