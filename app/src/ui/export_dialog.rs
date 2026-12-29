@@ -66,21 +66,25 @@ impl Root {
         self.open_export_setup(upload, cx);
     }
 
-    /// Esporta il progetto aperto come dice `to`.
-    pub(super) fn run_export(&mut self, to: Output, upload: bool, cx: &mut Context<Self>) {
+    /// Esporta il progetto aperto come dice `to`, col titolo scelto.
+    pub(super) fn run_export(
+        &mut self,
+        to: Output,
+        title: String,
+        upload: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(e) = self.editor.as_ref() else {
             return;
         };
         let p = e.doc.project.clone();
-        let of_montage = e
-            .is_montage()
-            .then(|| (e.file().to_path_buf(), p.title.clone().unwrap_or_default()));
+        let of_montage = e.is_montage().then(|| e.file().to_path_buf());
         let src = e.clip_path().to_path_buf();
         let dir = src.parent().map(PathBuf::from).unwrap_or_default();
         let out = match &of_montage {
-            Some((_, title)) => {
+            Some(_) => {
                 let dir = p.montage_dir(dir.parent().unwrap_or(&dir));
-                let stem = montage::file_stem(title);
+                let stem = montage::file_stem(&title);
                 let first = dir.join(format!("{stem}.mp4"));
                 if let Err(err) = std::fs::create_dir_all(&dir) {
                     self.show_error(format!("Non riesco a creare {}: {err}", dir.display()), cx);
@@ -100,7 +104,11 @@ impl Root {
                 unique_name(&dir, &stem, "modifica")
             }
         };
-        if ExportJob::start(p, out, to, upload, of_montage).is_some() {
+        // Un titolo uguale al gioco non è un titolo: la clip mostra già quello.
+        let game = out.parent().and_then(|d| d.file_name());
+        let title =
+            Some(title).filter(|t| of_montage.is_some() || game.is_none_or(|g| g != t.as_str()));
+        if ExportJob::start(p, out, to, upload, title, of_montage).is_some() {
             self.export_hidden = false;
             watch(cx);
         }
@@ -115,9 +123,10 @@ impl Root {
     fn exported(&mut self, job: &ExportJob, res: Result<(), String>, cx: &mut Context<Self>) {
         match res {
             Ok(()) => {
+                self.export_title = None;
                 // L'editor riscrive il progetto: deve saperlo anche lui.
                 if let Some(e) = self.editor.as_mut()
-                    && job.montage.as_ref().is_some_and(|(f, _)| f == e.file())
+                    && job.montage.as_ref().is_some_and(|f| f == e.file())
                 {
                     e.doc.project.exported = Some(job.out.clone());
                 }
@@ -311,12 +320,12 @@ fn watch(cx: &mut Context<Root>) {
                     return export::current().is_none();
                 };
                 if res.is_ok() {
-                    let add = match &job.montage {
-                        Some((_, title)) => Job::AddTitled(job.out.clone(), title.clone()),
+                    let add = match &job.title {
+                        Some(title) => Job::AddTitled(job.out.clone(), title.clone()),
                         None => Job::Add(job.out.clone()),
                     };
                     cx.global::<Ui>().library.send(add);
-                    if let Some((file, _)) = &job.montage
+                    if let Some(file) = &job.montage
                         && let Err(e) = montage::patch(file, |p| p.exported = Some(job.out.clone()))
                     {
                         crate::log_msg(&format!("montaggio: export non segnato: {e}"));
