@@ -1,4 +1,4 @@
-//! Finestra che precede l'export: qualità, risoluzione, fps, codec e peso
+//! Finestra che precede l'export: titolo, qualità, risoluzione, fps, codec e peso
 //! stimato. Ricorda le ultime scelte. Invio esporta, Esc annulla, frecce per
 //! scegliere.
 
@@ -17,11 +17,13 @@ use gpui::{
     prelude::FluentBuilder, px, relative,
 };
 
+use super::fireshare_form::field;
 use super::input::{InputEvent, TextInput};
 use super::shell::{Page, Root, tip};
 use super::widgets::{fraction_at, slider_on};
 use super::{Ui, theme};
 use crate::editor::codecs;
+use crate::ui_logic::upload_title;
 
 actions!(
     export_setup,
@@ -36,15 +38,17 @@ actions!(
 );
 
 const KEYS: &str = "ExportSetup && !TextInput";
+/// Anche mentre si scrive: portano dal titolo alle righe e viceversa.
+const ROW_KEYS: &str = "ExportSetup";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", ExportGo, Some(KEYS)),
         KeyBinding::new("escape", ExportCancel, Some(KEYS)),
-        KeyBinding::new("up", ExportUp, Some(KEYS)),
-        KeyBinding::new("shift-tab", ExportUp, Some(KEYS)),
-        KeyBinding::new("down", ExportDown, Some(KEYS)),
-        KeyBinding::new("tab", ExportDown, Some(KEYS)),
+        KeyBinding::new("up", ExportUp, Some(ROW_KEYS)),
+        KeyBinding::new("shift-tab", ExportUp, Some(ROW_KEYS)),
+        KeyBinding::new("down", ExportDown, Some(ROW_KEYS)),
+        KeyBinding::new("tab", ExportDown, Some(ROW_KEYS)),
         KeyBinding::new("left", ExportLeft, Some(KEYS)),
         KeyBinding::new("right", ExportRight, Some(KEYS)),
     ]);
@@ -66,8 +70,14 @@ pub struct ExportSetup {
     video: Video,
     /// Codec della registrazione: quello di partenza dell'export.
     recording: Codec,
-    /// "Clutch 1v3, 0:38".
-    name: String,
+    /// "0:38".
+    length: String,
+    /// Titolo mostrato all'apertura: resta quello se il campo è vuoto.
+    was: String,
+    title: Entity<TextInput>,
+    _title_sub: Subscription,
+    /// Il titolo prende il focus appena è disegnato.
+    focus_title: bool,
     free: Option<u64>,
     /// Riga scelta con la tastiera; `None` finché si usa il mouse.
     row: Option<Row>,
@@ -334,6 +344,22 @@ impl Root {
                     .map(display_title)
             })
             .unwrap_or_else(|| crate::ui_logic::file_name(e.clip_path()));
+        // Export non riuscito: si riparte dal titolo già scritto.
+        let text = self
+            .export_title
+            .take()
+            .filter(|(file, _)| file == e.file())
+            .map_or_else(|| title.clone(), |(_, t)| t);
+        let input = cx.new(|cx| {
+            let mut t = TextInput::new(title.clone(), cx);
+            t.set_text(&text, cx);
+            t
+        });
+        let sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit => this.confirm_export_setup(cx),
+            InputEvent::Cancel => this.close_export_setup(cx),
+            InputEvent::Changed => {}
+        });
         let video = source_video(p, &clips, &cfg, montage);
         let ms = u64::try_from(video.dur_us / 1000).unwrap_or(0);
         self.export_setup = Some(ExportSetup {
@@ -341,11 +367,15 @@ impl Root {
             prefs: cfg.export,
             video,
             recording: recording(&cfg),
-            name: format!("{title}, {}", fmt_duration(ms)),
+            length: fmt_duration(ms),
+            was: title,
+            title: input,
+            _title_sub: sub,
+            focus_title: true,
             free: crate::disk::free_bytes(e.clip_path()),
             row: None,
             focus: cx.focus_handle(),
-            take_focus: true,
+            take_focus: false,
             track: Rc::default(),
             drag: false,
             inside: false,
@@ -390,6 +420,8 @@ impl Root {
             return;
         }
         let (prefs, upload) = (s.prefs, s.upload);
+        let title = upload_title(s.title.read(cx).text(), &s.was);
+        self.export_title = (self.editor.as_ref()).map(|e| (e.file().to_path_buf(), title.clone()));
         let path = crate::app::config_path();
         let mut cfg = Config::load(&path);
         if cfg.export != prefs {
@@ -399,7 +431,7 @@ impl Root {
             }
         }
         self.close_export_setup(cx);
-        self.run_export(plan.into(), upload, cx);
+        self.run_export(plan.into(), title, upload, cx);
     }
 
     fn edit_setup(&mut self, f: impl FnOnce(&mut ExportSetup), cx: &mut Context<Self>) {
@@ -429,6 +461,14 @@ impl Root {
             |s| {
                 let rows = s.rows();
                 let at = s.row.and_then(|r| rows.iter().position(|x| *x == r));
+                s.typing = None;
+                // Sopra la prima riga c'è il titolo.
+                s.focus_title = dir < 0 && at.unwrap_or(0) == 0;
+                s.take_focus = !s.focus_title;
+                if s.focus_title {
+                    s.row = None;
+                    return;
+                }
                 s.row = Some(match at {
                     None => rows[0],
                     Some(i) => {
@@ -497,6 +537,9 @@ impl Root {
         if std::mem::take(&mut s.take_focus) {
             window.focus(&s.focus);
         }
+        if std::mem::take(&mut s.focus_title) {
+            window.focus(&s.title.read(cx).focus_handle(cx));
+        }
         let s = self.export_setup.as_ref()?;
         let plan = s.plan();
         let v = s.video;
@@ -544,7 +587,7 @@ impl Root {
                         div()
                             .mt(px(3.))
                             .text_color(theme::muted())
-                            .child(format!("{}. {after}", s.name)),
+                            .child(format!("Durata {}. {after}", s.length)),
                     ),
             )
             .when(s.changed(&plan), |d| {
@@ -563,6 +606,20 @@ impl Root {
                         })),
                 )
             });
+
+        let title = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(label("Titolo"))
+            .child(
+                field(s.title.clone())
+                    .h(px(36.))
+                    .px(px(14.))
+                    .overflow_hidden()
+                    .font_family(theme::UI)
+                    .text_size(px(13.)),
+            );
 
         let quality = div()
             .flex()
@@ -704,7 +761,7 @@ impl Root {
 
         // Bordo alto fermo: aprendo Personalizzata cresce solo in basso.
         let height = f32::from(window.viewport_size().height);
-        let top = ((height - 470.) / 2.).max(16.);
+        let top = ((height - 540.) / 2.).max(16.);
         Some(
             deferred(
                 super::widgets::scrim("export-setup-scrim")
@@ -753,6 +810,7 @@ impl Root {
                             .max_h(px(height - top - 16.))
                             .overflow_y_scroll()
                             .child(header)
+                            .child(title)
                             .child(quality)
                             .child(rows)
                             .children(warning)

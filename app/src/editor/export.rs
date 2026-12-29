@@ -57,8 +57,10 @@ impl From<Plan> for Output {
 pub struct ExportJob {
     pub out: PathBuf,
     pub upload: bool,
-    /// File e nome del montaggio esportato.
-    pub montage: Option<(PathBuf, String)>,
+    /// Titolo della clip esportata; `None` = il nome del gioco.
+    pub title: Option<String>,
+    /// File del montaggio esportato.
+    pub montage: Option<PathBuf>,
     total_us: i64,
     started: Instant,
     progress: Arc<AtomicI64>,
@@ -98,7 +100,8 @@ impl ExportJob {
         out: PathBuf,
         to: Output,
         upload: bool,
-        montage: Option<(PathBuf, String)>,
+        title: Option<String>,
+        montage: Option<PathBuf>,
     ) -> Option<Arc<ExportJob>> {
         let mut slot = slot();
         if slot.is_some() {
@@ -141,6 +144,7 @@ impl ExportJob {
         let job = Arc::new(ExportJob {
             out,
             upload,
+            title,
             montage,
             total_us,
             started: Instant::now(),

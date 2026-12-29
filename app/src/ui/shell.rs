@@ -45,6 +45,9 @@ pub struct Root {
     pub(super) export_setup: Option<super::export_setup::ExportSetup>,
     /// Finestra appena chiusa: il focus torna all'editor.
     pub(super) export_refocus: bool,
+    /// Titolo scritto per l'ultimo export (file del progetto): se non riesce,
+    /// "Riprova" lo ritrova.
+    pub(super) export_title: Option<(std::path::PathBuf, String)>,
     /// Clip eliminate ma ancora annullabili: nascoste, nel Cestino allo scadere.
     pub(super) pending_delete: Vec<(u64, Vec<i64>)>,
     /// Per mandare al Cestino le clip in attesa se la finestra si chiude.
@@ -146,6 +149,7 @@ impl Root {
             export_hidden: false,
             export_setup: None,
             export_refocus: false,
+            export_title: None,
             settings: Settings::load(
                 cx.global::<Ui>().bridge.clone(),
                 cx.global::<Ui>().library.cleanup().limit,

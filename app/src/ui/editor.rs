@@ -860,7 +860,11 @@ impl Root {
                 Page::Library
             };
         }
-        self.focus.focus(window);
+        // "Esporta e carica" chiude l'editor con la finestra di Fireshare già
+        // aperta: la tastiera resta al suo campo titolo.
+        if self.upload_dlg.is_none() {
+            self.focus.focus(window);
+        }
         cx.notify();
     }
 
