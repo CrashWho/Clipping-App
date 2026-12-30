@@ -248,8 +248,6 @@ jobs:
           "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Build release
         run: cargo build --release --workspace
-      - name: Build esempi
-        run: cargo build --release --workspace --examples
       # In release: riusa quanto già compilato sopra, niente seconda build debug.
       - name: Test
         run: cargo test --release --workspace
@@ -259,15 +257,19 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/clipping.exe dist/ -ErrorAction Stop
-          Copy-Item target/release/examples/probe.exe dist/ -ErrorAction Stop
-          Copy-Item target/release/examples/record10s.exe dist/ -ErrorAction Stop
-          Copy-Item target/release/examples/compositor_proto.exe dist/ -ErrorAction Stop
-          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" dist/ -ErrorAction Stop
-          # ffmpeg.exe: taglio rapido ed export dell'editor.
-          Copy-Item "$env:FFMPEG_DIR\bin\ffmpeg.exe" dist/ -ErrorAction Stop
-          # Le DLL FFmpeg che l'app carica: senza, l'exe non parte.
-          foreach ($dll in "avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll", "avfilter-*.dll", "ffmpeg.exe") {
+          # Solo le DLL FFmpeg che l'app carica: senza, l'exe non parte. Le
+          # altre (avfilter, avdevice) e ffmpeg.exe pesano e non servono.
+          foreach ($dll in "avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll") {
+            Copy-Item "$env:FFMPEG_DIR\bin\$dll" dist/ -ErrorAction Stop
             if (-not (Get-ChildItem dist -Filter $dll)) { throw "DLL FFmpeg mancante in dist: $dll" }
+          }
+          # Nessun file di dist chiede una DLL FFmpeg che non c'è.
+          $need = Get-ChildItem dist | ForEach-Object {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_.FullName))
+            [regex]::Matches($text, '\b(av|sw)[a-z]+-\d+\.dll') | ForEach-Object { $_.Value }
+          } | Sort-Object -Unique
+          foreach ($dll in $need) {
+            if (-not (Test-Path "dist\$dll")) { throw "DLL FFmpeg richiesta ma assente in dist: $dll" }
           }
           Get-ChildItem dist | Format-Table Name, Length
       # Installer Inno Setup (già sui runner Windows) e prova silenziosa:
@@ -287,10 +289,9 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "clipping-inst"
           $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
           if ($p.ExitCode) { throw "setup: $($p.ExitCode)" }
-          foreach ($f in "clipping.exe", "ffmpeg.exe", "unins000.exe") {
+          foreach ($f in "clipping.exe", "unins000.exe") {
             if (-not (Test-Path "$dir\$f")) { throw "installazione senza $f" }
           }
-          if (Test-Path "$dir\probe.exe") { throw "gli strumenti di prova non vanno installati" }
           Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
           # Il disinstallatore si copia in TEMP e finisce dopo: si aspetta.
           for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
@@ -369,9 +370,8 @@ jobs:
           z = zipfile.ZipFile("clipping-win64.zip")
           if z.testzip(): no("zip rovinato")
           names = z.namelist()
-          for f in ("clipping.exe", "ffmpeg.exe"):
-              if f not in names: no(f"manca {f} nella radice dello zip")
-          for f in ("avcodec", "avformat", "avutil", "swresample", "swscale", "avfilter"):
+          if "clipping.exe" not in names: no("manca clipping.exe nella radice dello zip")
+          for f in ("avcodec", "avformat", "avutil", "swresample", "swscale"):
               if not any(n.startswith(f + "-") and n.endswith(".dll") for n in names): no(f"manca {f}-*.dll")
           exe = z.read("clipping.exe")
           if not os.environ["URL"] or os.environ["URL"].encode() not in exe: no("exe senza UPDATE_URL: aggiornamenti spenti")

@@ -1,6 +1,5 @@
 //! Impostazioni di export dell'editor (qualità, risoluzione, fps, codec) e
-//! cosa ne viene fuori per un video: misure, Mbps e peso stimato. Più
-//! l'avanzamento di `ffmpeg.exe` (taglio rapido).
+//! cosa ne viene fuori per un video: misure, Mbps e peso stimato.
 
 use serde::{Deserialize, Serialize};
 
@@ -315,15 +314,6 @@ impl Plan {
     }
 }
 
-/// `out_time_us=` da una riga di `-progress`.
-pub fn parse_progress(line: &str) -> Option<i64> {
-    line.trim()
-        .strip_prefix("out_time_us=")?
-        .trim()
-        .parse()
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,14 +345,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!((plan(p, &v).width, plan(p, &v).height), (3440, 1440));
-    }
-
-    #[test]
-    fn progress_lines() {
-        assert_eq!(parse_progress("out_time_us=1500000"), Some(1_500_000));
-        assert_eq!(parse_progress(" out_time_us=42 \r"), Some(42));
-        assert_eq!(parse_progress("out_time_us=N/A"), None);
-        assert_eq!(parse_progress("frame=12"), None);
     }
 
     #[test]

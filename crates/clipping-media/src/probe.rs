@@ -11,10 +11,10 @@ use ffmpeg_sys_next as ff;
 use crate::{EAGAIN, check};
 
 /// Contesto di input aperto, chiuso al drop.
-struct Input(*mut ff::AVFormatContext);
+pub(crate) struct Input(pub(crate) *mut ff::AVFormatContext);
 
 impl Input {
-    fn open(path: &Path) -> Result<Input> {
+    pub(crate) fn open(path: &Path) -> Result<Input> {
         let c = CString::new(path.to_string_lossy().as_bytes())?;
         let mut ctx: *mut ff::AVFormatContext = ptr::null_mut();
         // SAFETY: percorso NUL-terminato, ctx in uscita.
@@ -32,7 +32,7 @@ impl Input {
         }
     }
 
-    fn streams(&self) -> &[*mut ff::AVStream] {
+    pub(crate) fn streams(&self) -> &[*mut ff::AVStream] {
         // SAFETY: il contesto è aperto; streams ha nb_streams elementi.
         unsafe {
             let c = &*self.0;

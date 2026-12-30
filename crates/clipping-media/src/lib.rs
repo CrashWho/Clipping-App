@@ -11,6 +11,7 @@
 mod audio_enc;
 #[cfg(windows)]
 mod convert;
+mod copy;
 #[cfg(windows)]
 mod gpu_out;
 mod mux;
@@ -29,6 +30,7 @@ use clipping_core::ring::Packet;
 use ffmpeg_sys_next as ff;
 
 pub use audio_enc::AacEncoder;
+pub use copy::{CANCELLED, copy_clip};
 pub use mux::{ClipWriter, write_clip, write_mp4};
 pub use probe::{probe, thumbnail};
 pub use reader::{AudioPick, OUT_RATE, Reader, Sample};

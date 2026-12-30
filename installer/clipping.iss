@@ -45,9 +45,17 @@ Name: "it"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "desktopicon"; Description: "Collegamento sul desktop"; Flags: unchecked
 Name: "autostart"; Description: "Avvia Clipping con Windows"; Flags: unchecked
 
+[InstallDelete]
+; Non servono più dalla 1.0.16: installando sopra una versione vecchia si tolgono.
+Type: files; Name: "{app}\ffmpeg.exe"
+Type: files; Name: "{app}\avfilter-*.dll"
+Type: files; Name: "{app}\avdevice-*.dll"
+Type: files; Name: "{app}\probe.exe"
+Type: files; Name: "{app}\record10s.exe"
+Type: files; Name: "{app}\compositor_proto.exe"
+
 [Files]
-; Senza gli strumenti di prova.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "probe.exe,record10s.exe,compositor_proto.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\Clipping"; Filename: "{app}\clipping.exe"
@@ -64,8 +72,8 @@ Filename: "{app}\clipping.exe"; Description: "Avvia Clipping"; Flags: nowait pos
 ; sostituiti) e le cache (miniature, log, aggiornamenti scaricati). Solo i
 ; nomi dei file nostri, mai la cartella intera. Le clip non si toccano.
 Type: files; Name: "{app}\clipping.exe"
+; File delle versioni fino alla 1.0.15.
 Type: files; Name: "{app}\ffmpeg.exe"
-; Strumenti di prova: non installati, ma arrivano con lo zip degli aggiornamenti.
 Type: files; Name: "{app}\probe.exe"
 Type: files; Name: "{app}\record10s.exe"
 Type: files; Name: "{app}\compositor_proto.exe"

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use clipping_core::config::{Config, Container};
 use clipping_core::library::display_title;
-use clipping_core::playback::{Marks, fmt_tc, seek_by, trim_args, unique_name};
+use clipping_core::playback::{Marks, fmt_tc, seek_by, unique_name};
 use gpui::{
     AnyElement, App, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage,
@@ -299,20 +299,15 @@ impl Root {
             c => c,
         };
         let dst = unique_name(&dir, &stem, "taglio", to);
-        let hvc1 = from == Container::Mkv && crate::ffmpeg::is_hevc(&src);
-        let args = trim_args(&src, &dst, p.marks.start_us, p.marks.end_us, hvc1);
+        let range = (p.marks.start_us, p.marks.end_us);
         let cancel = Arc::new(AtomicBool::new(false));
         p.saving = Some(cancel.clone());
         cx.notify();
         let task = cx.background_executor().spawn({
             let dst = dst.clone();
             async move {
-                let r = crate::ffmpeg::run(&args, |_| {}, &cancel);
-                if r.is_err() {
-                    // Mai un file a metà in libreria.
-                    let _ = std::fs::remove_file(&dst);
-                }
-                r
+                clipping_media::copy_clip(&src, &dst, to, Some(range), &cancel)
+                    .map_err(|e| format!("{e:#}"))
             }
         });
         cx.spawn(async move |this, cx| {
@@ -330,7 +325,7 @@ impl Root {
                             .unwrap_or_default();
                         r.show_info(format!("Taglio salvato: {name}"), cx);
                     }
-                    Err(e) if e == "annullato" => {}
+                    Err(e) if e == clipping_media::CANCELLED => {}
                     Err(e) => r.show_error_action(
                         "Taglio non riuscito",
                         e.to_string(),
