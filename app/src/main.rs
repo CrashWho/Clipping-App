@@ -20,7 +20,6 @@ mod editor;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod engine;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-mod ffmpeg;
 #[cfg(windows)]
 mod foreground;
 #[cfg(windows)]

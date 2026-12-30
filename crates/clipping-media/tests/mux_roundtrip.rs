@@ -10,7 +10,7 @@ use clipping_core::config::Container;
 use clipping_core::playback::us_to_frame;
 use clipping_core::ring::{Packet, PacketRing};
 use clipping_media::{
-    AacEncoder, ClipWriter, StreamInfo, VIDEO_STREAM, VideoParams, write_clip, write_mp4,
+    AacEncoder, ClipWriter, StreamInfo, VIDEO_STREAM, VideoParams, copy_clip, write_clip, write_mp4,
 };
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi as ff;
@@ -43,6 +43,12 @@ fn mpeg4_video(secs: i32) -> (VideoParams, Vec<Packet>) {
 
 /// Come [`mpeg4_video`] con l'encoder software `name` (es. `libaom-av1`).
 fn sw_video(name: &std::ffi::CStr, secs: i32) -> (VideoParams, Vec<Packet>) {
+    encode_video(name, secs, true)
+}
+
+/// Senza `scene_cuts` i keyframe di `mpeg4` sono solo quelli di inizio GOP,
+/// non anche a ogni salto di luminosità.
+fn encode_video(name: &std::ffi::CStr, secs: i32, scene_cuts: bool) -> (VideoParams, Vec<Packet>) {
     let mut out = Vec::new();
     unsafe {
         let codec = ff::avcodec_find_encoder_by_name(name.as_ptr());
@@ -61,6 +67,14 @@ fn sw_video(name: &std::ffi::CStr, secs: i32) -> (VideoParams, Vec<Packet>) {
         let mut opts: *mut ff::AVDictionary = ptr::null_mut();
         ff::av_dict_set(&mut opts, c"usage".as_ptr(), c"realtime".as_ptr(), 0);
         ff::av_dict_set(&mut opts, c"cpu-used".as_ptr(), c"8".as_ptr(), 0);
+        if !scene_cuts {
+            ff::av_dict_set(
+                &mut opts,
+                c"sc_threshold".as_ptr(),
+                c"1000000000".as_ptr(),
+                0,
+            );
+        }
         // Kvazaar senza AVX2: la DLL Windows di FFmpeg usata in CI ci va in
         // crash (anche `ffmpeg.exe` da solo). L'app non usa Kvazaar.
         ff::av_dict_set(
@@ -731,4 +745,109 @@ fn grabbed_frames_match_the_read_ones() {
     r.seek(1_000_000).unwrap();
     assert!(r.collect().is_none());
     assert!(r.grab(1_000_000).unwrap());
+}
+
+/// Pacchetti di `path`: (stream, pts µs, dts µs, keyframe), e tag del video.
+fn packets_of(path: &std::path::Path) -> (Vec<(usize, i64, i64, bool)>, u32) {
+    let mut input = ffmpeg::format::input(path).unwrap();
+    let tag = unsafe { (*input.stream(0).unwrap().parameters().as_ptr()).codec_tag };
+    let v = input
+        .packets()
+        .map(|(s, p)| {
+            let us =
+                |t: Option<i64>| unsafe { ff::av_rescale_q(t.unwrap(), s.time_base().into(), US) };
+            (s.index(), us(p.pts()), us(p.dts()), p.is_key())
+        })
+        .collect();
+    (v, tag)
+}
+
+fn no_cancel() -> std::sync::atomic::AtomicBool {
+    std::sync::atomic::AtomicBool::new(false)
+}
+
+/// Il taglio inizia nel punto scelto, a metà GOP: il keyframe prima c'è ma
+/// con tempi negativi, e la clip dura quanto chiesto con tutte le tracce.
+#[test]
+fn trim_starts_inside_the_gop() {
+    quiet_ffmpeg();
+    let (video, mut packets) = encode_video(c"mpeg4", 3, false);
+    let keys: Vec<i64> = packets
+        .iter()
+        .filter(|p| p.keyframe)
+        .map(|p| p.pts)
+        .collect();
+    let key = *keys.iter().rfind(|&&k| k < 1_490_000).unwrap();
+    let info = StreamInfo {
+        audio: (0..2)
+            .map(|_| AacEncoder::new(1).unwrap().params())
+            .collect(),
+        video,
+    };
+    for stream in 1..=2 {
+        let mut aac = AacEncoder::new(stream).unwrap();
+        packets.extend(sine_audio(&mut aac, 3, 440.0));
+    }
+    packets.sort_by_key(|p| p.dts);
+    let src = temp_mp4("trim-src.mp4");
+    write_mp4(&src, &info, &packets).unwrap();
+    for to in [Container::Mp4, Container::Mov] {
+        let dst = temp_mp4(&format!("trim-dst.{}", to.ext()));
+        copy_clip(&src, &dst, to, Some((1_500_000, 2_500_000)), &no_cancel()).unwrap();
+        let m = clipping_media::probe(&dst).unwrap();
+        assert!((980..=1_050).contains(&m.duration_ms), "{}", m.duration_ms);
+        assert_eq!(m.audio_tracks, 2);
+        let (p, _) = packets_of(&dst);
+        let video: Vec<_> = p.iter().filter(|p| p.0 == 0).collect();
+        assert!(video[0].3, "non parte da un keyframe");
+        let want = key - 1_500_000;
+        assert!((video[0].1 - want).abs() < 1_000, "{} {keys:?}", video[0].1);
+        assert!(video.last().unwrap().1 < 1_000_000);
+        // L'anteprima parte dal punto scelto.
+        let mut r = clipping_media::Reader::open(&dst, None).unwrap();
+        r.set_audio(false);
+        let Some(clipping_media::Sample::Video { pts_us, .. }) = r.read().unwrap() else {
+            panic!("niente video")
+        };
+        assert!((0..40_000).contains(&pts_us), "primo frame a {pts_us}");
+    }
+}
+
+#[test]
+fn trim_cancelled_or_empty_leaves_no_file() {
+    let src = two_track_clip("trim-cancel-src.mp4");
+    let dst = temp_mp4("trim-cancel.mp4");
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let e = copy_clip(&src, &dst, Container::Mp4, Some((0, 1_000_000)), &stop).unwrap_err();
+    assert_eq!(format!("{e:#}"), clipping_media::CANCELLED);
+    assert!(!dst.exists());
+    assert!(copy_clip(&src, &dst, Container::Mp4, Some((500_000, 0)), &no_cancel()).is_err());
+    assert!(!dst.exists());
+}
+
+/// MKV → MP4 (copia per Fireshare): tutto il video, HEVC col tipo `hvc1`.
+#[test]
+fn mkv_becomes_mp4() {
+    quiet_ffmpeg();
+    let (video, mut packets) = sw_video(c"libkvazaar", 2);
+    let mut aac = AacEncoder::new(1).unwrap();
+    packets.extend(sine_audio(&mut aac, 2, 440.0));
+    let info = StreamInfo {
+        video,
+        audio: vec![aac.params()],
+    };
+    let src = temp_mp4("remux-src.mkv");
+    write_clip(&src, Container::Mkv, &info, &ring_snapshot(packets), None).unwrap();
+    let dst = temp_mp4("remux-dst.mp4");
+    copy_clip(&src, &dst, Container::Mp4, None, &no_cancel()).unwrap();
+    let (p, tag) = packets_of(&dst);
+    assert_eq!(p.iter().filter(|p| p.0 == 0).count(), 2 * FPS as usize);
+    assert_eq!(tag, u32::from_le_bytes(*b"hvc1"));
+    let m = clipping_media::probe(&dst).unwrap();
+    assert!(
+        (1_950..=2_100).contains(&m.duration_ms),
+        "{}",
+        m.duration_ms
+    );
+    assert_eq!(m.audio_tracks, 1);
 }

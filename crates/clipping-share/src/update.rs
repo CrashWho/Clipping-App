@@ -237,6 +237,24 @@ pub fn cleanup_old(install: &Path, replaced: &[PathBuf]) {
     }
 }
 
+/// File messi nella cartella dalle versioni fino alla 1.0.15 e non più usati:
+/// un aggiornamento non li toglie, perché sostituisce solo quelli che porta.
+const OBSOLETE: [&str; 6] = [
+    "ffmpeg.exe",
+    "avfilter-11.dll",
+    "avdevice-62.dll",
+    "probe.exe",
+    "record10s.exe",
+    "compositor_proto.exe",
+];
+
+/// Toglie i file [`OBSOLETE`] da `install`, dopo un aggiornamento.
+pub fn remove_obsolete(install: &Path) {
+    for f in OBSOLETE {
+        let _ = fs::remove_file(install.join(f));
+    }
+}
+
 fn agent() -> ureq::Agent {
     crate::agent(Duration::from_secs(60), None)
 }
@@ -498,6 +516,21 @@ mod tests {
             "file non nostri restano"
         );
         assert!(install.join("clipping.exe").exists());
+    }
+
+    #[test]
+    fn obsolete_files_are_removed() {
+        let d = tmp("obsoleti");
+        for f in OBSOLETE.iter().chain(&["clipping.exe", "avcodec-62.dll"]) {
+            fs::write(d.join(f), b"x").unwrap();
+        }
+        remove_obsolete(&d);
+        let mut left: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["avcodec-62.dll", "clipping.exe"]);
     }
 
     /// Server HTTP minimo: `/r/<nome>` rinvia a `/f/<nome>`, che dà il file

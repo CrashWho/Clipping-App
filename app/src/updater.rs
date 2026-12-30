@@ -166,6 +166,8 @@ pub fn on_startup() -> bool {
             .map(PathBuf::from)
             .collect();
         update::cleanup_old(&install, &list);
+        #[cfg(windows)]
+        update::remove_obsolete(&install);
         let _ = std::fs::remove_file(old_list());
     }
     let staged = work_dir().join("staged");

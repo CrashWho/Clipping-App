@@ -22,7 +22,6 @@ options=('!strip' '!debug')
 package() {
   local ad="$startdir/AppDir"
   install -Dm755 "$ad/usr/bin/clipping" "$pkgdir/usr/lib/clipping/bin/clipping"
-  install -Dm755 "$ad/usr/bin/ffmpeg" "$pkgdir/usr/lib/clipping/bin/ffmpeg"
   # rpath del binario: $ORIGIN/../lib → /usr/lib/clipping/lib.
   install -d "$pkgdir/usr/lib/clipping/lib"
   cp -P "$ad"/usr/lib/*.so.* "$pkgdir/usr/lib/clipping/lib/"

@@ -19,7 +19,16 @@ const VIDEO_TIME_BASE: ff::AVRational = ff::AVRational {
 };
 
 /// Tag `hvc1`: HEVC con parametri solo nell'header, riproducibile anche da QuickTime.
-const TAG_HVC1: u32 = u32::from_le_bytes(*b"hvc1");
+pub(crate) const TAG_HVC1: u32 = u32::from_le_bytes(*b"hvc1");
+
+/// Nome FFmpeg del muxer di `container`.
+pub(crate) fn muxer_name(container: Container) -> &'static std::ffi::CStr {
+    match container {
+        Container::Mp4 => c"mp4",
+        Container::Mkv => c"matroska",
+        Container::Mov => c"mov",
+    }
+}
 
 /// Scrive `packets` (tempi in µs, ordinati per dts) in un MP4 a `path`.
 ///
@@ -108,17 +117,12 @@ impl ClipWriter {
         };
         // Il tag `hvc1` e `movflags` esistono solo in MP4 e MOV.
         let mkv = container == Container::Mkv;
-        let muxer = match container {
-            Container::Mp4 => c"mp4",
-            Container::Mkv => c"matroska",
-            Container::Mov => c"mov",
-        };
         unsafe {
             check(
                 ff::avformat_alloc_output_context2(
                     &mut w.ctx,
                     ptr::null(),
-                    muxer.as_ptr(),
+                    muxer_name(container).as_ptr(),
                     cpath.as_ptr(),
                 ),
                 "avformat_alloc_output_context2",

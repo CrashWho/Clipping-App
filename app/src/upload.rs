@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use clipping_core::config::Container;
-use clipping_core::playback::remux_args;
 
 use crate::bridge::UiEvent;
 
@@ -98,8 +97,14 @@ impl Mp4Copy {
             file: dir.join(format!("{stem}.mp4")),
             dir,
         };
-        let args = remux_args(clip, &copy.file, crate::ffmpeg::is_hevc(clip));
-        crate::ffmpeg::run(&args, |_| {}, &AtomicBool::new(false)).map_err(|e| err(&e))?;
+        clipping_media::copy_clip(
+            clip,
+            &copy.file,
+            Container::Mp4,
+            None,
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| err(&format!("{e:#}")))?;
         Ok(copy)
     }
 }

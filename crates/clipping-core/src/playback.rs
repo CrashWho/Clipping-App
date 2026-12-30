@@ -147,72 +147,6 @@ pub fn unique_name(dir: &Path, stem: &str, suffix: &str, container: Container) -
     }
 }
 
-fn secs(us: i64) -> String {
-    format!("{}.{:03}", us / 1_000_000, us % 1_000_000 / 1_000)
-}
-
-/// Argomenti di `ffmpeg` per il taglio senza ricodifica, con tutte le tracce.
-/// Il file parte dal keyframe prima dell'inizio (serve a decodificare), ma
-/// con tempi negativi: l'edit list li salta e la clip inizia nel punto scelto.
-/// `hvc1`: HEVC da un MKV, che non dice il tipo giusto per i lettori Apple.
-pub fn trim_args(src: &Path, dst: &Path, start_us: i64, end_us: i64, hvc1: bool) -> Vec<String> {
-    let start = start_us.max(0);
-    let dur = (end_us - start).max(0);
-    let src = src.to_string_lossy();
-    let dst = dst.to_string_lossy();
-    let (ss, t) = (secs(start), secs(dur));
-    let tag: &[&str] = if hvc1 { &["-tag:v", "hvc1"] } else { &[] };
-    let mut args = vec![
-        "-hide_banner",
-        "-nostdin",
-        "-y",
-        "-ss",
-        &ss,
-        "-i",
-        &src,
-        "-t",
-        &t,
-        "-map",
-        "0",
-        "-c",
-        "copy",
-        "-avoid_negative_ts",
-        "disabled",
-        "-movflags",
-        "+faststart",
-    ];
-    args.extend(tag);
-    args.push(&dst);
-    args.iter().map(|s| s.to_string()).collect()
-}
-
-/// Argomenti di `ffmpeg` per copiare video e audio in un altro formato,
-/// senza ricodifica.
-pub fn remux_args(src: &Path, dst: &Path, hvc1: bool) -> Vec<String> {
-    let src = src.to_string_lossy();
-    let dst = dst.to_string_lossy();
-    let mut args = vec![
-        "-hide_banner",
-        "-nostdin",
-        "-y",
-        "-i",
-        &src,
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a?",
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-    ];
-    if hvc1 {
-        args.extend(["-tag:v", "hvc1"]);
-    }
-    args.push(&dst);
-    args.iter().map(|s| s.to_string()).collect()
-}
-
 /// Somma `src * gain` dentro `dst` (fino alla lunghezza minore).
 pub fn mix_add(dst: &mut [f32], src: &[f32], gain: f32) {
     for (d, s) in dst.iter_mut().zip(src) {
@@ -486,38 +420,6 @@ mod tests {
             unique_name(&d, "R6 2026", "taglio", Container::Mp4),
             d.join("R6 2026 (taglio 3).mp4")
         );
-    }
-
-    #[test]
-    fn trim_command() {
-        let a = trim_args(
-            Path::new("in.mp4"),
-            Path::new("out.mp4"),
-            1_500_000,
-            4_250_000,
-            false,
-        );
-        let want = [
-            "-hide_banner",
-            "-nostdin",
-            "-y",
-            "-ss",
-            "1.500",
-            "-i",
-            "in.mp4",
-            "-t",
-            "2.750",
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "disabled",
-            "-movflags",
-            "+faststart",
-            "out.mp4",
-        ];
-        assert_eq!(a, want);
     }
 
     #[test]
