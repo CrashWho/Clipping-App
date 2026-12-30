@@ -1,6 +1,7 @@
 //! Indice SQLite della libreria e riconciliazione con la cartella delle clip.
 
 use crate::cleanup::{marked, twin_key};
+use crate::config::Container;
 use crate::library::{Clip, created_from_name, is_edited_name};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -500,7 +501,7 @@ fn not_clips(dir: &str) -> bool {
         .any(|d| *d == dir || (cfg!(windows) && d.eq_ignore_ascii_case(dir)))
 }
 
-/// Ogni `root/<Gioco>/*.mp4`: (percorso, gioco = nome della cartella).
+/// Ogni video `root/<Gioco>/*` in un formato di [`Container`]: (percorso, gioco = nome della cartella).
 pub fn scan_files(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(root) else {
@@ -520,11 +521,7 @@ pub fn scan_files(root: &Path) -> Vec<(PathBuf, String)> {
         };
         for f in files.flatten() {
             let p = f.path();
-            let is_mp4 = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-            if is_mp4 && f.file_type().is_ok_and(|t| t.is_file()) {
+            if Container::of(&p).is_some() && f.file_type().is_ok_and(|t| t.is_file()) {
                 out.push((p, game.clone()));
             }
         }
@@ -918,14 +915,16 @@ mod tests {
     }
 
     #[test]
-    fn scan_ignores_non_mp4_and_root_files() {
+    fn scan_ignores_non_videos_and_root_files() {
         let root = tmpdir("scan");
         fs::write(root.join("sciolto.mp4"), b"x").unwrap();
         put(&root, "Minecraft", "note.txt", 1);
         put(&root, "Minecraft", "Minecraft_2026-11-30_10-00-00.MP4", 1);
+        put(&root, "Minecraft", "Minecraft_2026-11-30_11-00-00.mkv", 1);
+        put(&root, "Minecraft", "Minecraft_2026-11-30_12-00-00.mov", 1);
         put(&root, "Minecraft", "x.mp4.part", 1);
         let files = scan_files(&root);
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.len(), 3);
         assert_eq!(files[0].1, "Minecraft");
     }
 

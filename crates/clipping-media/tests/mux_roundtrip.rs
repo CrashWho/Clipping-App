@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 
+use clipping_core::config::Container;
+use clipping_core::playback::us_to_frame;
 use clipping_core::ring::{Packet, PacketRing};
 use clipping_media::{
-    AacEncoder, Mp4Writer, StreamInfo, VIDEO_STREAM, VideoParams, write_mp4, write_mp4_from,
+    AacEncoder, ClipWriter, StreamInfo, VIDEO_STREAM, VideoParams, write_clip, write_mp4,
 };
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi as ff;
@@ -231,7 +233,7 @@ fn mux_start_inside_gop_cuts_exactly() {
     // A metà GOP: il keyframe è a 1 s, la clip deve partire da 1,5 s.
     let start = 1_500_000;
     let path = temp_mp4("start_gop.mp4");
-    write_mp4_from(&path, &info, &packets, Some(start)).unwrap();
+    write_clip(&path, Container::Mp4, &info, &packets, Some(start)).unwrap();
     let input = ffmpeg::format::input(&path).unwrap();
     let want = end - start;
     let duration = input.duration();
@@ -352,7 +354,7 @@ fn writer_streams_without_keeping_packets() {
     let path = temp_mp4("writer.mp4");
     let mut all: Vec<Packet> = packets.into_iter().chain(audio).collect();
     all.sort_by_key(|p| p.dts);
-    let mut w = Mp4Writer::create(&path, &info).unwrap();
+    let mut w = ClipWriter::create(&path, Container::Mp4, &info).unwrap();
     for p in &all {
         w.write(p).unwrap();
     }
@@ -363,6 +365,76 @@ fn writer_streams_without_keeping_packets() {
         (9_800_000..=10_200_000).contains(&r.duration_us),
         "durata {} µs",
         r.duration_us
+    );
+}
+
+/// Ogni codec in ogni formato: metadati, miniatura e tutti i frame.
+#[test]
+fn every_codec_fits_every_container() {
+    use clipping_media::{Reader, Sample};
+    quiet_ffmpeg();
+    for (enc, codec) in [
+        (c"libopenh264", "h264"),
+        (c"libkvazaar", "hevc"),
+        (c"libaom-av1", "av1"),
+    ] {
+        let (video, mut packets) = sw_video(enc, 2);
+        let mut aac = AacEncoder::new(1).unwrap();
+        packets.extend(sine_audio(&mut aac, 2, 440.0));
+        packets.sort_by_key(|p| p.dts);
+        let info = StreamInfo {
+            video,
+            audio: vec![aac.params()],
+        };
+        for c in Container::ALL {
+            // AV1 in MOV non è previsto (vedi `Container::holds`).
+            if codec == "av1" && c == Container::Mov {
+                continue;
+            }
+            let what = format!("{codec} in {}", c.label());
+            let path = temp_mp4(&format!("all-{codec}.{}", c.ext()));
+            write_clip(&path, c, &info, &packets, None).expect(&what);
+            let m = clipping_media::probe(&path).unwrap();
+            assert_eq!((m.codec.as_str(), m.audio_tracks), (codec, 1), "{what}");
+            assert_eq!(m.fps, FPS as u32, "{what}");
+            let thumb = temp_mp4("all.jpg");
+            clipping_media::thumbnail(&path, &thumb, 160).expect(&what);
+            let mut r = Reader::open(&path, None).unwrap();
+            let (mut frames, mut next) = (0, None);
+            while let Some(s) = r.read().unwrap() {
+                match s {
+                    Sample::Video { .. } => frames += 1,
+                    // Un frame attaccato all'altro: niente gracchi.
+                    Sample::Audio { pts_us, pcm, .. } => {
+                        let at = us_to_frame(pts_us + 1_000_000);
+                        assert!(next.is_none_or(|n| n == at), "{what}: {next:?} {at}");
+                        next = Some(at + pcm.len() as u64 / 2);
+                    }
+                }
+            }
+            assert_eq!(frames, 2 * FPS, "{what}");
+        }
+    }
+}
+
+/// L'MKV non sa saltare i frame prima dell'inizio: la clip parte dal keyframe,
+/// ma resta intera e in ordine.
+#[test]
+fn mkv_starts_from_the_keyframe() {
+    quiet_ffmpeg();
+    let (video, mut packets) = mpeg4_video(3);
+    packets.sort_by_key(|p| p.dts);
+    let info = StreamInfo {
+        video,
+        audio: Vec::new(),
+    };
+    let path = temp_mp4("start_gop.mkv");
+    write_clip(&path, Container::Mkv, &info, &packets, Some(1_500_000)).unwrap();
+    let m = clipping_media::probe(&path).unwrap();
+    assert!(
+        (2_900..=3_100).contains(&m.duration_ms),
+        "{}",
+        m.duration_ms
     );
 }
 
@@ -386,7 +458,7 @@ fn writer_dropped_removes_file() {
         audio: Vec::new(),
     };
     let path = temp_mp4("writer-drop.mp4");
-    let mut w = Mp4Writer::create(&path, &info).unwrap();
+    let mut w = ClipWriter::create(&path, Container::Mp4, &info).unwrap();
     for p in packets.iter().take(10) {
         w.write(p).unwrap();
     }

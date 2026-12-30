@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, NaiveDateTime};
 
+use crate::config::Container;
 use crate::library::{Clip, is_edited_name};
 use crate::naming::is_clip_name;
 use crate::project::{OpenError, PROJECTS_DIR, Project};
@@ -157,8 +158,11 @@ fn read_projects(dir: &Path, used: &mut Used) -> Result<(), Blocked> {
             continue;
         };
         // Un nome finto con estensione: il titolo può avere dei punti.
-        used.projects
-            .extend(Used::key(&dir.join(format!("{stem}.mp4"))));
+        used.projects.extend(
+            Container::ALL
+                .iter()
+                .filter_map(|c| Used::key(&dir.join(format!("{stem}.{}", c.ext())))),
+        );
         if !rest.is_empty() {
             continue;
         }

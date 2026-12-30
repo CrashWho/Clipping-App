@@ -3,10 +3,14 @@
 //! a fine upload la clip è segnata come caricata e la UI copia il link.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+use clipping_core::config::Container;
+use clipping_core::playback::remux_args;
 
 use crate::bridge::UiEvent;
 
@@ -55,6 +59,12 @@ impl Uploader for clipping_share::Fireshare {
         tags: &[i64],
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<String, String> {
+        // Fireshare non prende gli MKV: ne va una copia in MP4.
+        let copy = match Container::of(path) {
+            Some(Container::Mkv) => Some(Mp4Copy::of(path)?),
+            _ => None,
+        };
+        let path = copy.as_ref().map_or(path, |c| &c.file);
         clipping_share::Fireshare::upload(self, path, title, game, tags, progress)
             .map_err(|e| e.to_string())
     }
@@ -65,6 +75,39 @@ impl Uploader for clipping_share::Fireshare {
 
     fn exists(&mut self, video_id: &str) -> Result<Option<String>, String> {
         clipping_share::Fireshare::exists(self, video_id).map_err(|e| e.to_string())
+    }
+}
+
+/// Copia in MP4 di una clip, senza ricodifica, in una cartella temporanea che
+/// sparisce con lei. Il nome resta: Fireshare ci cerca il gioco.
+struct Mp4Copy {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Mp4Copy {
+    fn of(clip: &Path) -> Result<Mp4Copy, String> {
+        let err = |e: &dyn std::fmt::Display| format!("Copia in MP4 non riuscita: {e}");
+        let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
+        // Accanto alla clip e non in /tmp, che su Linux sta spesso in RAM.
+        let dir = clip.with_file_name(".clipping-fireshare");
+        // Rimasta da un crash.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| err(&e))?;
+        let copy = Mp4Copy {
+            file: dir.join(format!("{stem}.mp4")),
+            dir,
+        };
+        let args = remux_args(clip, &copy.file, crate::ffmpeg::is_hevc(clip));
+        crate::ffmpeg::run(&args, |_| {}, &AtomicBool::new(false)).map_err(|e| err(&e))?;
+        Ok(copy)
+    }
+}
+
+impl Drop for Mp4Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 

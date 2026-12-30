@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::config::Container;
+
 pub const DESKTOP: &str = "Desktop";
 
 /// Caratteri massimi di un nome preso dal titolo della finestra.
@@ -374,22 +376,24 @@ pub fn clip_path(
     root: &Path,
     game: &str,
     at: chrono::NaiveDateTime,
+    container: Container,
     exists: impl Fn(&Path) -> bool,
 ) -> PathBuf {
     let dir = sanitize_dir(game);
     let stamp = at.format("%Y-%m-%d_%H-%M-%S");
     let folder = root.join(&dir);
-    let mut candidate = folder.join(format!("{dir}_{stamp}.mp4"));
+    let ext = container.ext();
+    let mut candidate = folder.join(format!("{dir}_{stamp}.{ext}"));
     let mut n = 2u32;
     while exists(&candidate) {
-        candidate = folder.join(format!("{dir}_{stamp}_{n}.mp4"));
+        candidate = folder.join(format!("{dir}_{stamp}_{n}.{ext}"));
         n += 1;
     }
     candidate
 }
 
 /// Vero solo per i nomi scritti da [`clip_path`]:
-/// `<Gioco>/<Gioco>_AAAA-MM-GG_HH-MM-SS[_N].mp4`. Un video messo lì da altri,
+/// `<Gioco>/<Gioco>_AAAA-MM-GG_HH-MM-SS[_N].<formato>`. Un video messo lì da altri,
 /// o una clip rinominata a mano, non lo è.
 pub fn is_clip_name(path: &Path) -> bool {
     let part = |p: Option<&std::ffi::OsStr>| p.and_then(|s| s.to_str()).map(str::to_lowercase);
@@ -430,9 +434,15 @@ mod tests {
             .unwrap()
             .and_hms_opt(19, 1, 5)
             .unwrap();
-        let first = clip_path(Path::new("/c"), "Rainbow: Six_Siege", at, |_| false);
+        let first = clip_path(
+            Path::new("/c"),
+            "Rainbow: Six_Siege",
+            at,
+            Container::Mp4,
+            |_| false,
+        );
         assert!(is_clip_name(&first), "{}", first.display());
-        let second = clip_path(Path::new("/c"), "R6", at, |p| {
+        let second = clip_path(Path::new("/c"), "R6", at, Container::Mp4, |p| {
             !p.to_string_lossy().contains("_2.mp4")
         });
         assert!(is_clip_name(&second), "{}", second.display());
@@ -634,7 +644,7 @@ mod tests {
     #[test]
     fn clip_path_format() {
         let root = Path::new("root");
-        let p = clip_path(root, "Overwatch 2", at(), |_| false);
+        let p = clip_path(root, "Overwatch 2", at(), Container::Mp4, |_| false);
         assert_eq!(
             p,
             root.join("Overwatch 2")
@@ -647,10 +657,10 @@ mod tests {
         let root = Path::new("root");
         let base = root.join("G").join("G_2026-12-02_12-41-03.mp4");
         let b2 = base.clone();
-        let p = clip_path(root, "G", at(), |x| x == b2);
+        let p = clip_path(root, "G", at(), Container::Mp4, |x| x == b2);
         assert_eq!(p, root.join("G").join("G_2026-12-02_12-41-03_2.mp4"));
         let two = root.join("G").join("G_2026-12-02_12-41-03_2.mp4");
-        let p = clip_path(root, "G", at(), |x| x == base || x == two);
+        let p = clip_path(root, "G", at(), Container::Mp4, |x| x == base || x == two);
         assert_eq!(p, root.join("G").join("G_2026-12-02_12-41-03_3.mp4"));
     }
 

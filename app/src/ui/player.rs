@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clipping_core::config::Config;
+use clipping_core::config::{Config, Container};
 use clipping_core::library::display_title;
 use clipping_core::playback::{Marks, fmt_tc, seek_by, trim_args, unique_name};
 use gpui::{
@@ -291,8 +291,16 @@ impl Root {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "clip".into());
-        let dst = unique_name(&dir, &stem, "taglio");
-        let args = trim_args(&src, &dst, p.marks.start_us, p.marks.end_us);
+        // Dall'MKV si passa all'MP4: senza edit list il taglio partirebbe dal
+        // keyframe prima del punto scelto.
+        let from = Container::of(&src).unwrap_or_default();
+        let to = match from {
+            Container::Mkv => Container::Mp4,
+            c => c,
+        };
+        let dst = unique_name(&dir, &stem, "taglio", to);
+        let hvc1 = from == Container::Mkv && crate::ffmpeg::is_hevc(&src);
+        let args = trim_args(&src, &dst, p.marks.start_us, p.marks.end_us, hvc1);
         let cancel = Arc::new(AtomicBool::new(false));
         p.saving = Some(cancel.clone());
         cx.notify();

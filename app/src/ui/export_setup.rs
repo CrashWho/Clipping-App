@@ -1,12 +1,12 @@
-//! Finestra che precede l'export: titolo, qualità, risoluzione, fps, codec e peso
-//! stimato. Ricorda le ultime scelte. Invio esporta, Esc annulla, frecce per
+//! Finestra che precede l'export: titolo, qualità, risoluzione, fps, codec,
+//! formato e peso stimato. Ricorda le ultime scelte. Invio esporta, Esc annulla, frecce per
 //! scegliere.
 
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
-use clipping_core::config::{Codec, Config, EncoderDevice};
+use clipping_core::config::{Codec, Config, Container, EncoderDevice};
 use clipping_core::export::{ExportPrefs, MBPS, Plan, Quality, Video, cost, height_label};
 use clipping_core::library::{Clip, display_title, fmt_duration, fmt_size};
 use clipping_core::project::{Project, Source};
@@ -23,6 +23,7 @@ use super::shell::{Page, Root, tip};
 use super::widgets::{fraction_at, slider_on};
 use super::{Ui, theme};
 use crate::editor::codecs;
+use crate::editor::export::Output;
 use crate::ui_logic::upload_title;
 
 actions!(
@@ -62,6 +63,7 @@ enum Row {
     Height,
     Fps,
     Codec,
+    Format,
 }
 
 pub struct ExportSetup {
@@ -70,6 +72,8 @@ pub struct ExportSetup {
     video: Video,
     /// Codec della registrazione: quello di partenza dell'export.
     recording: Codec,
+    /// Formato della registrazione, come sopra.
+    recorded_as: Container,
     /// "0:38".
     length: String,
     /// Titolo mostrato all'apertura: resta quello se il campo è vuoto.
@@ -169,7 +173,7 @@ impl ExportSetup {
         if self.prefs.quality == Quality::Custom {
             v.push(Row::Mbps);
         }
-        v.extend([Row::Height, Row::Fps, Row::Codec]);
+        v.extend([Row::Height, Row::Fps, Row::Codec, Row::Format]);
         v
     }
 
@@ -252,6 +256,36 @@ impl ExportSetup {
             .collect()
     }
 
+    fn format(&self, plan: &Plan) -> Container {
+        let want = self.prefs.container.unwrap_or(self.recorded_as);
+        want.for_codec(plan.codec)
+    }
+
+    fn formats(&self, plan: &Plan) -> Vec<Opt<Container>> {
+        Container::ALL
+            .into_iter()
+            .map(|c| {
+                let off = !c.holds(plan.codec);
+                Opt {
+                    value: c,
+                    label: c.label().into(),
+                    tip: off.then(|| format!("{} non può contenere AV1", c.label())),
+                    off,
+                }
+            })
+            .collect()
+    }
+
+    fn format_hint(&self, plan: &Plan) -> String {
+        match self.format(plan) {
+            Container::Mp4 => "Va bene quasi ovunque",
+            Container::Mkv if self.upload => "Su Fireshare va una copia in MP4",
+            Container::Mkv => "Browser e telefoni spesso non lo aprono",
+            Container::Mov => "Per Mac e programmi di montaggio",
+        }
+        .into()
+    }
+
     fn set_quality(&mut self, q: Quality) {
         if q == Quality::Custom && self.prefs.quality != Quality::Custom {
             // Si parte dagli Mbps che si stavano usando.
@@ -299,6 +333,11 @@ impl ExportSetup {
                     self.prefs.codec = Some(c);
                 }
             }
+            Some(Row::Format) => {
+                if let Some(c) = next(&self.formats(&plan), self.format(&plan), dir) {
+                    self.prefs.container = Some(c);
+                }
+            }
             None => {}
         }
     }
@@ -309,6 +348,7 @@ impl ExportSetup {
             || self.prefs.height_for(&self.video) != 0
             || self.prefs.fps_for(&self.video) != 0
             || self.prefs.codec.is_some_and(|c| c != self.recording)
+            || self.prefs.container.is_some_and(|c| c != self.recorded_as)
     }
 }
 
@@ -367,6 +407,7 @@ impl Root {
             prefs: cfg.export,
             video,
             recording: recording(&cfg),
+            recorded_as: cfg.container,
             length: fmt_duration(ms),
             was: title,
             title: input,
@@ -420,6 +461,7 @@ impl Root {
             return;
         }
         let (prefs, upload) = (s.prefs, s.upload);
+        let to = Output::new(plan, s.format(&plan));
         let title = upload_title(s.title.read(cx).text(), &s.was);
         self.export_title = (self.editor.as_ref()).map(|e| (e.file().to_path_buf(), title.clone()));
         let path = crate::app::config_path();
@@ -431,7 +473,7 @@ impl Root {
             }
         }
         self.close_export_setup(cx);
-        self.run_export(plan.into(), title, upload, cx);
+        self.run_export(to, title, upload, cx);
     }
 
     fn edit_setup(&mut self, f: impl FnOnce(&mut ExportSetup), cx: &mut Context<Self>) {
@@ -689,6 +731,19 @@ impl Root {
                     |s, c| s.prefs.codec = Some(c),
                     cx,
                 ),
+            ))
+            .child(choice(
+                "Formato",
+                s.format_hint(&plan),
+                pills(
+                    "export-format",
+                    s.formats(&plan),
+                    s.format(&plan),
+                    false,
+                    ring(Row::Format),
+                    |s, c| s.prefs.container = Some(c),
+                    cx,
+                ),
             ));
 
         let warning = (s.upload && plan.codec != Codec::H264).then(|| {
@@ -761,7 +816,7 @@ impl Root {
 
         // Bordo alto fermo: aprendo Personalizzata cresce solo in basso.
         let height = f32::from(window.viewport_size().height);
-        let top = ((height - 540.) / 2.).max(16.);
+        let top = ((height - 596.) / 2.).max(16.);
         Some(
             deferred(
                 super::widgets::scrim("export-setup-scrim")

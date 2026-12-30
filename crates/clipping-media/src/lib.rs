@@ -29,7 +29,7 @@ use clipping_core::ring::Packet;
 use ffmpeg_sys_next as ff;
 
 pub use audio_enc::AacEncoder;
-pub use mux::{Mp4Writer, write_mp4, write_mp4_from};
+pub use mux::{ClipWriter, write_clip, write_mp4};
 pub use probe::{probe, thumbnail};
 pub use reader::{AudioPick, OUT_RATE, Reader, Sample};
 #[cfg(windows)]

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::config::video_exists;
 use crate::project::{
     Item, PROJECTS_DIR, Project, Source, Track, TrackKind, VERSION, fit_rect, media_dir,
     project_path,
@@ -46,7 +47,7 @@ pub fn new_name(root: &Path, day: NaiveDate, removed: Option<&Path>) -> String {
         removed == Some(&file)
             || file.exists()
             || media_dir(&clip).exists()
-            || root.join(MONTAGES_DIR).join(format!("{n}.mp4")).exists()
+            || video_exists(&root.join(MONTAGES_DIR).join(format!("{n}.mp4")))
     };
     (1..)
         .map(|n| match n {

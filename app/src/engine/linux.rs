@@ -1,17 +1,15 @@
 //! Adattatori Linux del motore: cattura dal portale (PipeWire), encoder
-//! VAAPI/NVENC, audio PipeWire e `write_mp4`.
+//! VAAPI/NVENC, audio PipeWire e `write_clip`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use clipping_capture::{CaptureOptions, PortalCapture, RawFrame, now_us};
-use clipping_core::config::{Codec, Config};
+use clipping_core::config::{Codec, Config, Container};
 use clipping_core::media_math::{codec_fallback, encoder_codec, record_size, video_kbps};
 use clipping_core::ring::Packet;
-use clipping_media::{
-    AacEncoder, GpuFrame, InFrame, Plane, StreamInfo, VideoEncoder, write_mp4_from,
-};
+use clipping_media::{AacEncoder, GpuFrame, InFrame, Plane, StreamInfo, VideoEncoder, write_clip};
 
 use super::audio_watch::system_sources;
 use super::{
@@ -98,11 +96,14 @@ impl AudioEncode for AacEncoder {
     }
 }
 
-struct Mp4Muxer(StreamInfo);
+struct FileMuxer {
+    container: Container,
+    info: StreamInfo,
+}
 
-impl Muxer for Mp4Muxer {
+impl Muxer for FileMuxer {
     fn write(&self, path: &Path, packets: &[Packet], start_us: i64) -> Result<()> {
-        write_mp4_from(path, &self.0, packets, Some(start_us))
+        write_clip(path, self.container, &self.info, packets, Some(start_us))
     }
 }
 
@@ -253,10 +254,13 @@ fn build(cfg: &Config, sinks: Sinks<GpuFrame>) -> Result<Parts<GpuFrame>> {
         audio_params.push(enc.params());
         audio_encoders.push(Box::new(enc));
     }
-    let muxer = Arc::new(Mp4Muxer(StreamInfo {
-        video: video_encoder.params(),
-        audio: audio_params,
-    }));
+    let muxer = Arc::new(FileMuxer {
+        container: cfg.container,
+        info: StreamInfo {
+            video: video_encoder.params(),
+            audio: audio_params,
+        },
+    });
 
     let audio_sources = system_sources(cfg, system, mic, Arc::new(now_us))?;
     Ok(Parts {

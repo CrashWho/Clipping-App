@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clipping_core::config::video_exists;
 use clipping_core::montage;
 use clipping_core::playback::unique_name;
 use gpui::{
@@ -85,13 +86,13 @@ impl Root {
             Some(_) => {
                 let dir = p.montage_dir(dir.parent().unwrap_or(&dir));
                 let stem = montage::file_stem(&title);
-                let first = dir.join(format!("{stem}.mp4"));
+                let first = dir.join(format!("{stem}.{}", to.container.ext()));
                 if let Err(err) = std::fs::create_dir_all(&dir) {
                     self.show_error(format!("Non riesco a creare {}: {err}", dir.display()), cx);
                     return;
                 }
-                if first.exists() {
-                    unique_name(&dir, &stem, "modifica")
+                if video_exists(&first) {
+                    unique_name(&dir, &stem, "modifica", to.container)
                 } else {
                     first
                 }
@@ -101,7 +102,7 @@ impl Root {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "clip".into());
-                unique_name(&dir, &stem, "modifica")
+                unique_name(&dir, &stem, "modifica", to.container)
             }
         };
         // Un titolo uguale al gioco non è un titolo: la clip mostra già quello.

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Codec;
+use crate::config::{Codec, Container};
 
 /// Mbps minimi e massimi scritti a mano; il massimo vale per ogni qualità.
 pub const MBPS: (u32, u32) = (5, 120);
@@ -41,6 +41,8 @@ pub struct ExportPrefs {
     pub fps: u32,
     /// Assente = quello della registrazione.
     pub codec: Option<Codec>,
+    /// Assente = quello della registrazione.
+    pub container: Option<Container>,
 }
 
 impl Default for ExportPrefs {
@@ -51,6 +53,7 @@ impl Default for ExportPrefs {
             height: 0,
             fps: 0,
             codec: None,
+            container: None,
         }
     }
 }
