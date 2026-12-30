@@ -895,6 +895,16 @@ mod tests {
         while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
     }
 
+    /// Aspetta che `ok` diventi vero. A differenza di [`settle`] regge un
+    /// computer lento, dove fra due eventi passano più di 300 ms.
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "mai: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Servizio con miniature lente che scrivono nel `log` cosa succede.
     fn logged(name: &str, log: Arc<Mutex<Vec<String>>>) -> (LibraryService, PathBuf) {
         let root = tmpdir(name);
@@ -1407,34 +1417,32 @@ mod tests {
 
     #[test]
     fn service_turns_cleanup_on_and_off() {
-        let (svc, rx, root) = service("clean-job", true);
+        let (svc, _rx, root) = service("clean-job", true);
         let p = put(&root, "R6", "R6_2026-12-02_10-00-00.mp4");
+        let expiring = || svc.snapshot()[0].expires.is_some();
         svc.send(Job::Refresh(root.join("clip")));
-        settle(&rx);
+        until("clip in libreria", || !svc.snapshot().is_empty());
         assert_eq!(svc.cleanup(), CleanupState::default());
         // Limite 0 GB: tutto è di troppo.
         svc.send(Job::SetCleanup(Some(0)));
-        settle(&rx);
+        until("clip in scadenza", expiring);
         assert_eq!(svc.cleanup().limit, Some(0));
-        assert!(svc.snapshot()[0].expires.is_some());
-        svc.send(Job::SetFavorite(vec![svc.snapshot()[0].id], true));
-        settle(&rx);
-        let c = svc.snapshot()[0].clone();
-        assert!(c.favorite && c.expires.is_none());
-        svc.send(Job::SetFavorite(vec![c.id], false));
-        settle(&rx);
-        assert!(svc.snapshot()[0].expires.is_some());
+        let id = svc.snapshot()[0].id;
+        svc.send(Job::SetFavorite(vec![id], true));
+        until("preferita salva", || {
+            svc.snapshot()[0].favorite && !expiring()
+        });
+        svc.send(Job::SetFavorite(vec![id], false));
+        until("di nuovo in scadenza", expiring);
         svc.send(Job::SetLimit(50));
-        settle(&rx);
+        until("limite alzato", || !expiring());
         assert_eq!(svc.cleanup().limit, Some(50));
-        assert!(svc.snapshot()[0].expires.is_none(), "limite alzato");
         svc.send(Job::SetLimit(0));
-        settle(&rx);
-        assert!(svc.snapshot()[0].expires.is_some());
+        until("limite abbassato", expiring);
         svc.send(Job::SetCleanup(None));
         svc.send(Job::SetLimit(0));
-        settle(&rx);
-        assert!(svc.snapshot()[0].expires.is_none());
+        until("pulizia spenta", || !expiring());
+        svc.finish();
         assert_eq!(svc.cleanup(), CleanupState::default());
         assert!(p.exists());
     }
