@@ -1,5 +1,5 @@
 //! Export del progetto: stesso compositor e stesso mix dell'anteprima
-//! (`scene_at`, `mix_at`), encoder hardware del motore e MP4 scritto a
+//! (`scene_at`, `mix_at`), encoder hardware del motore e file scritto a
 //! flusso. Annullato o fallito non lascia file.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use clipping_capture::Frame;
-use clipping_core::config::{Codec, EncoderDevice};
+use clipping_core::config::{Codec, Container, EncoderDevice};
 use clipping_core::export::Plan;
 use clipping_core::playback::{MIX_RATE, us_to_frame};
 use clipping_core::project::{Project, Source};
@@ -20,7 +20,7 @@ use clipping_core::scene::{LayerSrc, audio_items, mix_at, scene_at};
 #[cfg(windows)]
 use clipping_gfx::create_device;
 use clipping_gfx::{Compositor, DrawLayer};
-use clipping_media::{AacEncoder, AudioPick, Mp4Writer, Reader, Sample, StreamInfo, VideoEncoder};
+use clipping_media::{AacEncoder, AudioPick, ClipWriter, Reader, Sample, StreamInfo, VideoEncoder};
 
 use super::gif::GifPlayer;
 use super::grade::Luts;
@@ -32,7 +32,7 @@ const AUDIO_BLOCK: usize = 1024;
 /// Le sorgenti audio finite da più di così si chiudono.
 const AUDIO_KEEP_US: i64 = 1_000_000;
 
-/// Come scrivere il file: misure, fps, codec e bitrate scelti.
+/// Come scrivere il file: formato, misure, fps, codec e bitrate scelti.
 #[derive(Debug, Clone, Copy)]
 pub struct Output {
     pub width: u32,
@@ -40,16 +40,18 @@ pub struct Output {
     pub fps: u32,
     pub codec: Codec,
     pub mbps: u32,
+    pub container: Container,
 }
 
-impl From<Plan> for Output {
-    fn from(p: Plan) -> Self {
+impl Output {
+    pub fn new(p: Plan, container: Container) -> Self {
         Output {
             width: p.width,
             height: p.height,
             fps: p.fps,
             codec: p.codec,
             mbps: p.mbps,
+            container,
         }
     }
 }
@@ -307,7 +309,7 @@ fn run(
         video: enc.params(),
         audio: aac.iter().map(|a| a.params()).collect(),
     };
-    let mut writer = Mp4Writer::create(out, &info)?;
+    let mut writer = ClipWriter::create(out, to.container, &info)?;
 
     let total = p.duration_us().max(p.frame_us());
     let frames = (total * fps + 999_999) / 1_000_000;
@@ -533,6 +535,7 @@ mod tests {
                 fps,
                 codec: Codec::H264,
                 mbps: 8,
+                container: Container::of(out).unwrap(),
             },
             &AtomicI64::new(0),
             &AtomicBool::new(false),
@@ -604,7 +607,8 @@ mod tests {
         let src = clip(&d, "a.mp4", "320x180", 60, 1);
         let p = Project::from_clip(&src, 320, 180, 60, 4 * S, 1);
         for (w, h, fps) in [(640, 360, 60), (160, 90, 60), (640, 360, 30)] {
-            let seen = export_to(&p, &d.join("out.mp4"), w, h, fps);
+            let c = Container::ALL[(w / 160 + fps / 30) as usize % 3];
+            let seen = export_to(&p, &d.join(format!("out.{}", c.ext())), w, h, fps);
             assert_eq!(seen.size, (w, h));
             assert!((seen.frames as i64 - 4 * i64::from(fps)).abs() <= 1);
             assert_eq!((seen.flash.len(), seen.loud.len()), (1, 1));

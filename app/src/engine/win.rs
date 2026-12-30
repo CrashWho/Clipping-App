@@ -1,15 +1,15 @@
 //! Adattatori Windows del motore: cattura WGC/DXGI, encoder FFmpeg hardware,
-//! WASAPI e `write_mp4`.
+//! WASAPI e `write_clip`.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use clipping_capture::{Capture, Frame, Target, list_monitors, now_us};
-use clipping_core::config::{Codec, Config};
+use clipping_core::config::{Codec, Config, Container};
 use clipping_core::media_math::{codec_fallback, encoder_codec, record_size, video_kbps};
 use clipping_core::ring::Packet;
-use clipping_media::{AacEncoder, StreamInfo, VideoEncoder, list_gpus, write_mp4_from};
+use clipping_media::{AacEncoder, StreamInfo, VideoEncoder, list_gpus, write_clip};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
@@ -101,11 +101,14 @@ impl AudioEncode for AacEncoder {
     }
 }
 
-struct Mp4Muxer(StreamInfo);
+struct FileMuxer {
+    container: Container,
+    info: StreamInfo,
+}
 
-impl Muxer for Mp4Muxer {
+impl Muxer for FileMuxer {
     fn write(&self, path: &Path, packets: &[Packet], start_us: i64) -> Result<()> {
-        write_mp4_from(path, &self.0, packets, Some(start_us))
+        write_clip(path, self.container, &self.info, packets, Some(start_us))
     }
 }
 
@@ -189,10 +192,13 @@ fn build(cfg: &Config, sinks: Sinks<Frame>) -> Result<Parts<Frame>> {
         audio_params.push(enc.params());
         audio_encoders.push(Box::new(enc));
     }
-    let muxer = Arc::new(Mp4Muxer(StreamInfo {
-        video: video_encoder.params(),
-        audio: audio_params,
-    }));
+    let muxer = Arc::new(FileMuxer {
+        container: cfg.container,
+        info: StreamInfo {
+            video: video_encoder.params(),
+            audio: audio_params,
+        },
+    });
 
     let Sinks { video, system, mic } = sinks;
     let audio_sources = system_sources(cfg, system, mic, Arc::new(now_us))?;

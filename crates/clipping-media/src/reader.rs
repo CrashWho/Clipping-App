@@ -75,6 +75,27 @@ struct AudioDec {
     ctx: *mut ff::AVCodecContext,
     tb: ff::AVRational,
     swr: *mut ff::SwrContext,
+    /// Dove finisce l'ultimo frame: inizio del tratto continuo (µs) e
+    /// campioni da lì.
+    run: Option<(i64, i64)>,
+}
+
+impl AudioDec {
+    /// Tempo vero di un frame. L'MKV scrive i tempi al millesimo: presi così
+    /// i frame si accavallano o lasciano buchi di qualche campione, e l'audio
+    /// gracchia. Se il tempo torna, a meno dell'arrotondamento, si va avanti
+    /// contando i campioni.
+    fn steady(&mut self, pts_us: i64, samples: i64, rate: i64) -> i64 {
+        if self.tb.den > 1000 {
+            return pts_us;
+        }
+        let (from, count) = match self.run {
+            Some((from, n)) if (from + n * 1_000_000 / rate - pts_us).abs() <= 2_000 => (from, n),
+            _ => (pts_us, 0),
+        };
+        self.run = Some((from, count + samples));
+        from + count * 1_000_000 / rate
+    }
 }
 
 pub struct Reader {
@@ -485,8 +506,9 @@ impl Reader {
             if let Some(v) = &self.video {
                 ff::avcodec_flush_buffers(v.ctx);
             }
-            for a in &self.audio {
+            for a in &mut self.audio {
                 ff::avcodec_flush_buffers(a.ctx);
+                a.run = None;
                 // Il resampler tiene qualche campione: si butta.
                 ff::swr_init(a.swr);
             }
@@ -683,7 +705,7 @@ impl Reader {
     unsafe fn receive_audio(&mut self, i: usize) -> Result<()> {
         unsafe {
             loop {
-                let a = &self.audio[i];
+                let a = &mut self.audio[i];
                 let ret = ff::avcodec_receive_frame(a.ctx, self.frame);
                 if ret == ff::AVERROR(EAGAIN) || ret == ff::AVERROR_EOF || ret < 0 {
                     return Ok(());
@@ -696,6 +718,7 @@ impl Reader {
                     ff::av_rescale_q(ts, a.tb, US) - self.origin_us
                 };
                 let rate = f.sample_rate.max(1) as i64;
+                let pts_us = a.steady(pts_us, f.nb_samples as i64, rate);
                 let end_us = pts_us + f.nb_samples as i64 * 1_000_000 / rate;
                 if end_us <= self.skip_before {
                     ff::av_frame_unref(self.frame);
@@ -868,6 +891,7 @@ unsafe fn open_audio(index: usize, s: *mut ff::AVStream) -> Result<AudioDec> {
             ctx: ff::avcodec_alloc_context3(codec),
             tb: (*s).time_base,
             swr: ptr::null_mut(),
+            run: None,
         };
         if a.ctx.is_null() {
             bail!("allocazione decoder audio");

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clipping_core::config::{AudioMode, Codec, Config, DeviceChoice, EncoderDevice};
+use clipping_core::config::{AudioMode, Codec, Config, Container, DeviceChoice, EncoderDevice};
 use clipping_core::export::height_label;
 use clipping_core::library::{Clip, fmt_duration, fmt_size};
 use clipping_core::media_math::{ram_estimate_bytes, record_heights, record_size, suggested_mbps};
@@ -902,6 +902,32 @@ impl Root {
                 ),
             ),
             option(
+                "Formato del file",
+                Some(match cfg.container {
+                    Container::Mp4 if cfg.codec == Codec::Av1 => {
+                        "Va bene quasi ovunque. AV1 non può stare in MOV"
+                    }
+                    Container::Mp4 => "Va bene quasi ovunque",
+                    Container::Mkv => {
+                        "La clip può iniziare fino a 1 s prima. Su Fireshare va una copia in MP4"
+                    }
+                    Container::Mov => "Per Mac e programmi di montaggio",
+                }),
+                segmented_with(
+                    "container",
+                    &Container::ALL.map(|c| (c, c.label().into())),
+                    cfg.container,
+                    // AV1 in MOV non è previsto.
+                    if Container::Mov.holds(cfg.codec) {
+                        &[]
+                    } else {
+                        &[Container::Mov]
+                    },
+                    |this, v, cx| this.change(|c| c.container = v, cx),
+                    cx,
+                ),
+            ),
+            option(
                 "Fotogrammi al secondo",
                 Some("Più fps, file più grandi a parità di bitrate"),
                 segmented(
@@ -962,9 +988,9 @@ impl Root {
                     .child(encoder),
             ),
         ];
-        // Codec e fps restano fuori; il resto nel gruppo "Avanzate", aperto
+        // Codec, formato e fps restano fuori; il resto nel gruppo "Avanzate", aperto
         // da solo se manca l'encoder della scheda video (c'è da guardarci).
-        let mut advanced = rows.split_off(2);
+        let mut advanced = rows.split_off(3);
         // Codifica prima di "Dove sta il buffer", come nel mockup.
         advanced.swap(0, 1);
         let open = self.settings.advanced_open || self.buffer.no_hw_encoder;

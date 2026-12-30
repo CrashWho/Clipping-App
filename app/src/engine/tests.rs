@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clipping_core::config::{AudioMode, Config};
+use clipping_core::config::{AudioMode, Config, Container};
 
 use super::*;
 
@@ -398,6 +398,18 @@ fn save_twice_gives_two_files() {
         written[0].1, written[1].1,
         "stesso contenuto: il ring non è consumato"
     );
+}
+
+#[test]
+fn save_uses_the_chosen_format() {
+    let root = temp_root("format");
+    let h = harness(&Config {
+        container: Container::Mkv,
+        ..config(&root, AudioMode::Single, false)
+    });
+    h.feed(2);
+    let path = h.engine.save_clip("Gioco").unwrap().path;
+    assert_eq!(Container::of(&path), Some(Container::Mkv));
 }
 
 #[test]

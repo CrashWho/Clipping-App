@@ -1,10 +1,12 @@
-//! Scrittura MP4 dei pacchetti (clip del buffer ed export), senza ricodifica.
+//! Scrittura dei pacchetti (clip del buffer ed export) in MP4, MKV o MOV,
+//! senza ricodifica.
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
+use clipping_core::config::Container;
 use clipping_core::ring::Packet;
 use ffmpeg_sys_next as ff;
 
@@ -26,15 +28,17 @@ const TAG_HVC1: u32 = u32::from_le_bytes(*b"hvc1");
 /// in negativo) e convertiti nella timebase di ciascuno stream. In caso
 /// d'errore il file parziale viene rimosso.
 pub fn write_mp4(path: &Path, info: &StreamInfo, packets: &[Packet]) -> Result<()> {
-    write_mp4_from(path, info, packets, None)
+    write_clip(path, Container::Mp4, info, packets, None)
 }
 
-/// Come [`write_mp4`], ma lo zero del file è `start_us` (se dopo il primo
+/// Come [`write_mp4`] ma nel formato `container`, e lo zero del file è `start_us` (se dopo il primo
 /// pacchetto video): i frame prima, che servono solo a decodificare dal
 /// keyframe, finiscono in negativo e l'edit list li salta. Così la clip
 /// dura esattamente quanto chiesto anche se il keyframe è prima del taglio.
-pub fn write_mp4_from(
+/// L'MKV non ha edit list: lì la clip parte dal keyframe (al massimo 1 s prima).
+pub fn write_clip(
     path: &Path,
+    container: Container,
     info: &StreamInfo,
     packets: &[Packet],
     start_us: Option<i64>,
@@ -51,18 +55,18 @@ pub fn write_mp4_from(
         .or_else(|| packets.iter().map(|p| p.pts.min(p.dts)).min())
         .unwrap_or(0);
     let base = start_us.map_or(base, |s| s.max(base));
-    let mut w = Mp4Writer::open(path, info, base)?;
+    let mut w = ClipWriter::open(path, container, info, base)?;
     for p in packets {
         w.write(p)?;
     }
     w.finish()
 }
 
-/// MP4 scritto a flusso: i pacchetti vanno al file man mano (il muxer ne
+/// File scritto a flusso: i pacchetti vanno al file man mano (il muxer ne
 /// tiene in coda al massimo 1 s per alternare gli stream). `+faststart`
-/// mette l'indice in testa; solo la prima traccia audio è `default`. Se
+/// mette l'indice in testa (MP4 e MOV); solo la prima traccia audio è `default`. Se
 /// viene lasciato cadere senza `finish` il file si cancella.
-pub struct Mp4Writer {
+pub struct ClipWriter {
     ctx: *mut ff::AVFormatContext,
     pkt: *mut ff::AVPacket,
     path: PathBuf,
@@ -80,18 +84,18 @@ pub struct Mp4Writer {
 
 // SAFETY: i puntatori FFmpeg sono posseduti in esclusiva e usati solo con
 // `&mut self`.
-unsafe impl Send for Mp4Writer {}
+unsafe impl Send for ClipWriter {}
 
-impl Mp4Writer {
+impl ClipWriter {
     /// File nuovo a `path` con gli stream di `info`; i tempi partono da 0.
-    pub fn create(path: &Path, info: &StreamInfo) -> Result<Mp4Writer> {
-        Mp4Writer::open(path, info, 0)
+    pub fn create(path: &Path, container: Container, info: &StreamInfo) -> Result<ClipWriter> {
+        ClipWriter::open(path, container, info, 0)
     }
 
-    fn open(path: &Path, info: &StreamInfo, base: i64) -> Result<Mp4Writer> {
+    fn open(path: &Path, container: Container, info: &StreamInfo, base: i64) -> Result<ClipWriter> {
         let path_str = path.to_str().context("percorso non UTF-8")?;
         let cpath = CString::new(path_str).context("percorso con NUL")?;
-        let mut w = Mp4Writer {
+        let mut w = ClipWriter {
             ctx: ptr::null_mut(),
             pkt: ptr::null_mut(),
             path: path.to_path_buf(),
@@ -102,17 +106,24 @@ impl Mp4Writer {
             av1_header_missing: info.video.codec_id == ff::AVCodecID::AV_CODEC_ID_AV1
                 && info.video.extradata.is_empty(),
         };
+        // Il tag `hvc1` e `movflags` esistono solo in MP4 e MOV.
+        let mkv = container == Container::Mkv;
+        let muxer = match container {
+            Container::Mp4 => c"mp4",
+            Container::Mkv => c"matroska",
+            Container::Mov => c"mov",
+        };
         unsafe {
             check(
                 ff::avformat_alloc_output_context2(
                     &mut w.ctx,
                     ptr::null(),
-                    c"mp4".as_ptr(),
+                    muxer.as_ptr(),
                     cpath.as_ptr(),
                 ),
                 "avformat_alloc_output_context2",
             )?;
-            add_video_stream(w.ctx, &info.video)?;
+            add_video_stream(w.ctx, &info.video, !mkv)?;
             for (i, a) in info.audio.iter().enumerate() {
                 add_audio_stream(w.ctx, a, i == 0)?;
             }
@@ -125,7 +136,9 @@ impl Mp4Writer {
             w.opened = true;
 
             let mut opts: *mut ff::AVDictionary = ptr::null_mut();
-            ff::av_dict_set(&mut opts, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+            if !mkv {
+                ff::av_dict_set(&mut opts, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+            }
             let ret = ff::avformat_write_header(w.ctx, &mut opts);
             ff::av_dict_free(&mut opts);
             check(ret, "avformat_write_header")?;
@@ -209,7 +222,7 @@ impl Mp4Writer {
     }
 }
 
-impl Drop for Mp4Writer {
+impl Drop for ClipWriter {
     fn drop(&mut self) {
         unsafe {
             if !self.pkt.is_null() {
@@ -250,7 +263,11 @@ unsafe fn new_stream(ctx: *mut ff::AVFormatContext, extradata: &[u8]) -> Result<
     }
 }
 
-unsafe fn add_video_stream(ctx: *mut ff::AVFormatContext, v: &VideoParams) -> Result<()> {
+unsafe fn add_video_stream(
+    ctx: *mut ff::AVFormatContext,
+    v: &VideoParams,
+    hvc1: bool,
+) -> Result<()> {
     unsafe {
         let st = new_stream(ctx, &v.extradata)?;
         let par = &mut *(*st).codecpar;
@@ -258,7 +275,7 @@ unsafe fn add_video_stream(ctx: *mut ff::AVFormatContext, v: &VideoParams) -> Re
         par.codec_id = v.codec_id;
         par.width = v.width as i32;
         par.height = v.height as i32;
-        if v.codec_id == ff::AVCodecID::AV_CODEC_ID_HEVC {
+        if hvc1 && v.codec_id == ff::AVCodecID::AV_CODEC_ID_HEVC {
             par.codec_tag = TAG_HVC1;
         }
         // AV1 (`av01`): tag e `av1C` li sceglie il muxer.

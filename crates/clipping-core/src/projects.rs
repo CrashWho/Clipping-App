@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::config::Container;
 use crate::project::{Project, Source, TrackKind, adopt_old_project, project_path};
 
 /// Tipo di un elemento, per il colore nella miniatura (come nell'editor).
@@ -135,7 +136,7 @@ pub fn contents(videos: usize, images: usize, audios: usize) -> String {
     }
 }
 
-/// Export della clip (`<stem> (modifica).mp4`, `<stem> (modifica 2).mp4`…):
+/// Export della clip (`<stem> (modifica).mp4`, `<stem> (modifica 2).mkv`…):
 /// il più recente, con data e peso.
 pub fn latest_export(clip: &Path) -> Option<(PathBuf, SystemTime, u64)> {
     let dir = clip.parent()?;
@@ -146,7 +147,9 @@ pub fn latest_export(clip: &Path) -> Option<(PathBuf, SystemTime, u64)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?.strip_suffix(").mp4")?;
+            Container::of(Path::new(&name))?;
+            let (stem, _) = name.rsplit_once('.')?;
+            let rest = stem.strip_prefix(&prefix)?.strip_suffix(')')?;
             // Solo "" o " <numero>": niente "(modifica) (modifica)".
             if !(rest.is_empty()
                 || rest
@@ -292,7 +295,7 @@ mod tests {
         std::fs::write(&clip, b"x").unwrap();
         assert!(latest_export(&clip).is_none());
         std::fs::write(d.join("R6 2026 (modifica).mp4"), b"abc").unwrap();
-        std::fs::write(d.join("R6 2026 (modifica 2).mp4"), b"abcd").unwrap();
+        std::fs::write(d.join("R6 2026 (modifica 2).mkv"), b"abcd").unwrap();
         // Non sono export di questa clip.
         std::fs::write(d.join("R6 2026 (taglio).mp4"), b"x").unwrap();
         std::fs::write(d.join("R6 2026 (modifica) (modifica).mp4"), b"x").unwrap();

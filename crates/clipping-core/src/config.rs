@@ -25,6 +25,67 @@ impl Codec {
     }
 }
 
+/// Formato (contenitore) dei file video: dentro ci sono gli stessi video e
+/// audio, cambia solo chi li apre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Container {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+}
+
+impl Container {
+    pub const ALL: [Container; 3] = [Container::Mp4, Container::Mkv, Container::Mov];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Mkv => "mkv",
+            Container::Mov => "mov",
+        }
+    }
+
+    /// Nome mostrato all'utente.
+    pub fn label(self) -> &'static str {
+        match self {
+            Container::Mp4 => "MP4",
+            Container::Mkv => "MKV",
+            Container::Mov => "MOV",
+        }
+    }
+
+    /// Il formato può contenere quel codec: AV1 in MOV non è previsto.
+    pub fn holds(self, codec: Codec) -> bool {
+        !(self == Container::Mov && codec == Codec::Av1)
+    }
+
+    /// Questo formato, o MP4 se non può contenere il codec.
+    pub fn for_codec(self, codec: Codec) -> Container {
+        if self.holds(codec) {
+            self
+        } else {
+            Container::Mp4
+        }
+    }
+
+    /// Formato di un file, dall'estensione.
+    pub fn of(path: &Path) -> Option<Container> {
+        let ext = path.extension()?.to_str()?;
+        Self::ALL
+            .into_iter()
+            .find(|c| c.ext().eq_ignore_ascii_case(ext))
+    }
+}
+
+/// C'è già un video con questo nome, in un formato qualsiasi: due clip che
+/// cambiano solo nell'estensione avrebbero lo stesso progetto.
+pub fn video_exists(path: &Path) -> bool {
+    Container::ALL
+        .iter()
+        .any(|c| path.with_extension(c.ext()).exists())
+}
+
 /// Dove gira la codifica video. GPU di default; CPU è più pesante, per chi
 /// non ha un encoder hardware o lo preferisce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -47,6 +108,8 @@ pub struct Config {
     pub buffer_secs: u32,
     pub fps: u32,
     pub codec: Codec,
+    /// Formato dei file registrati.
+    pub container: Container,
     /// Codifica su GPU (encoder hardware) o CPU (software).
     pub encoder_device: EncoderDevice,
     /// Scheda video per cattura e codifica, per nome (come la elenca
@@ -126,6 +189,7 @@ impl Default for Config {
             buffer_secs: 60,
             fps: 60,
             codec: Codec::Hevc,
+            container: Container::Mp4,
             encoder_device: EncoderDevice::Gpu,
             gpu: None,
             bitrate_mbps: 20,
@@ -337,6 +401,7 @@ impl Config {
         if self.encoder_device == EncoderDevice::Cpu {
             self.codec = Codec::H264;
         }
+        self.container = self.container.for_codec(self.codec);
         // In caso di parita' vince il valore piu' basso (min_by_key e' stabile).
         self.fps = ALLOWED_FPS
             .into_iter()
@@ -380,6 +445,21 @@ mod tests {
         assert!(D::Default.is_on() && !D::Off.is_on());
         assert_eq!(D::Id("x".into()).endpoint(), Some("x"));
         assert_eq!(D::Default.endpoint(), None);
+    }
+
+    #[test]
+    fn container_from_path() {
+        use super::Container as C;
+        assert_eq!(C::of("a.b.MKV".as_ref()), Some(C::Mkv));
+        assert_eq!(C::of("a.mov".as_ref()), Some(C::Mov));
+        assert_eq!(C::of("a.mp4.tmp".as_ref()), None);
+        assert_eq!(C::of("mp4".as_ref()), None);
+        assert_eq!(C::Mov.for_codec(Codec::Av1), C::Mp4);
+        assert_eq!(C::Mov.for_codec(Codec::Hevc), C::Mov);
+        assert_eq!(C::Mkv.for_codec(Codec::Av1), C::Mkv);
+        // Config di prima: MP4.
+        let c: Config = toml::from_str("fps = 60").unwrap();
+        assert_eq!(c.container, C::Mp4);
     }
 
     #[test]

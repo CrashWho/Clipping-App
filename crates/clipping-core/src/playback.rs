@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use crate::config::{Container, video_exists};
+
 /// Frequenza del mix audio del player.
 pub const MIX_RATE: u64 = 48_000;
 
@@ -126,17 +128,19 @@ pub fn seek_by(cur_us: i64, delta_us: i64, dur_us: i64) -> i64 {
     cur_us.saturating_add(delta_us).clamp(0, dur_us.max(0))
 }
 
-/// `<stem> (<suffix>).mp4` in `dir`, numerato se esiste già: mai un file esistente.
-pub fn unique_name(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
+/// `<stem> (<suffix>).<formato>` in `dir`, numerato se esiste già (in un
+/// formato qualsiasi): mai un file esistente.
+pub fn unique_name(dir: &Path, stem: &str, suffix: &str, container: Container) -> PathBuf {
+    let ext = container.ext();
     let mut n = 1;
     loop {
         let name = if n == 1 {
-            format!("{stem} ({suffix}).mp4")
+            format!("{stem} ({suffix}).{ext}")
         } else {
-            format!("{stem} ({suffix} {n}).mp4")
+            format!("{stem} ({suffix} {n}).{ext}")
         };
         let p = dir.join(name);
-        if !p.exists() {
+        if !video_exists(&p) {
             return p;
         }
         n += 1;
@@ -150,13 +154,15 @@ fn secs(us: i64) -> String {
 /// Argomenti di `ffmpeg` per il taglio senza ricodifica, con tutte le tracce.
 /// Il file parte dal keyframe prima dell'inizio (serve a decodificare), ma
 /// con tempi negativi: l'edit list li salta e la clip inizia nel punto scelto.
-pub fn trim_args(src: &Path, dst: &Path, start_us: i64, end_us: i64) -> Vec<String> {
+/// `hvc1`: HEVC da un MKV, che non dice il tipo giusto per i lettori Apple.
+pub fn trim_args(src: &Path, dst: &Path, start_us: i64, end_us: i64, hvc1: bool) -> Vec<String> {
     let start = start_us.max(0);
     let dur = (end_us - start).max(0);
     let src = src.to_string_lossy();
     let dst = dst.to_string_lossy();
     let (ss, t) = (secs(start), secs(dur));
-    [
+    let tag: &[&str] = if hvc1 { &["-tag:v", "hvc1"] } else { &[] };
+    let mut args = vec![
         "-hide_banner",
         "-nostdin",
         "-y",
@@ -174,11 +180,37 @@ pub fn trim_args(src: &Path, dst: &Path, start_us: i64, end_us: i64) -> Vec<Stri
         "disabled",
         "-movflags",
         "+faststart",
-        &dst,
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    ];
+    args.extend(tag);
+    args.push(&dst);
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+/// Argomenti di `ffmpeg` per copiare video e audio in un altro formato,
+/// senza ricodifica.
+pub fn remux_args(src: &Path, dst: &Path, hvc1: bool) -> Vec<String> {
+    let src = src.to_string_lossy();
+    let dst = dst.to_string_lossy();
+    let mut args = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-i",
+        &src,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ];
+    if hvc1 {
+        args.extend(["-tag:v", "hvc1"]);
+    }
+    args.push(&dst);
+    args.iter().map(|s| s.to_string()).collect()
 }
 
 /// Somma `src * gain` dentro `dst` (fino alla lunghezza minore).
@@ -443,14 +475,15 @@ mod tests {
     #[test]
     fn unique_names() {
         let d = tmpdir("uniq");
-        let a = unique_name(&d, "R6 2026", "taglio");
+        let a = unique_name(&d, "R6 2026", "taglio", Container::Mp4);
         assert_eq!(a, d.join("R6 2026 (taglio).mp4"));
         std::fs::write(&a, b"x").unwrap();
-        let b = unique_name(&d, "R6 2026", "taglio");
-        assert_eq!(b, d.join("R6 2026 (taglio 2).mp4"));
+        // Occupato anche se l'altro è in un formato diverso.
+        let b = unique_name(&d, "R6 2026", "taglio", Container::Mkv);
+        assert_eq!(b, d.join("R6 2026 (taglio 2).mkv"));
         std::fs::write(&b, b"x").unwrap();
         assert_eq!(
-            unique_name(&d, "R6 2026", "taglio"),
+            unique_name(&d, "R6 2026", "taglio", Container::Mp4),
             d.join("R6 2026 (taglio 3).mp4")
         );
     }
@@ -462,6 +495,7 @@ mod tests {
             Path::new("out.mp4"),
             1_500_000,
             4_250_000,
+            false,
         );
         let want = [
             "-hide_banner",

@@ -14,6 +14,12 @@ pub fn last_lines(text: &str, n: usize) -> String {
 #[cfg(any(windows, target_os = "linux"))]
 pub use imp::run;
 
+/// Il video di `path` è HEVC.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn is_hevc(path: &std::path::Path) -> bool {
+    clipping_media::probe(path).is_ok_and(|m| m.codec == "hevc")
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 mod imp {
     use std::io::{BufRead, BufReader, Read};

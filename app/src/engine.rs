@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clipping_core::config::{AudioMode, Codec, Config};
+use clipping_core::config::{AudioMode, Codec, Config, video_exists};
 use clipping_core::media_math::{codec_fallback, mix_into};
 use clipping_core::naming::clip_path;
 use clipping_core::ring::{AUDIO_PREROLL_US, Packet, PacketRing};
@@ -969,16 +969,15 @@ impl Engine {
     }
 
     /// Salva gli ultimi `buffer_secs` secondi in
-    /// `<save_root>/<gioco>/<gioco>_<data>.mp4` e ritorna a file scritto. La
+    /// `<save_root>/<gioco>/<gioco>_<data>.<formato>` e ritorna a file scritto. La
     /// cattura e la codifica continuano durante il salvataggio; in caso
     /// d'errore il ring resta intatto.
     pub fn save_clip(&self, game: &str) -> Result<SavedClip> {
         let _saving = lock(&self.saving);
         let pipeline = self.pipeline()?;
         let root = self.cfg.save_root.clone().unwrap_or_else(default_save_root);
-        let path = clip_path(&root, game, chrono::Local::now().naive_local(), |p| {
-            p.exists()
-        });
+        let now = chrono::Local::now().naive_local();
+        let path = clip_path(&root, game, now, self.cfg.container, video_exists);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creazione di {}", dir.display()))?;
