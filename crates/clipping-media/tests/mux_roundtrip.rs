@@ -61,6 +61,14 @@ fn sw_video(name: &std::ffi::CStr, secs: i32) -> (VideoParams, Vec<Packet>) {
         let mut opts: *mut ff::AVDictionary = ptr::null_mut();
         ff::av_dict_set(&mut opts, c"usage".as_ptr(), c"realtime".as_ptr(), 0);
         ff::av_dict_set(&mut opts, c"cpu-used".as_ptr(), c"8".as_ptr(), 0);
+        // Kvazaar senza AVX2: la DLL Windows di FFmpeg usata in CI ci va in
+        // crash (anche `ffmpeg.exe` da solo). L'app non usa Kvazaar.
+        ff::av_dict_set(
+            &mut opts,
+            c"kvazaar-params".as_ptr(),
+            c"cpuid=0".as_ptr(),
+            0,
+        );
         assert!(ff::avcodec_open2(ctx, codec, &mut opts) >= 0);
         ff::av_dict_free(&mut opts);
         let params = VideoParams {
