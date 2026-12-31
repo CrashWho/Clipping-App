@@ -156,6 +156,10 @@ pub struct EngineStatus {
     /// La scheda video si è persa o l'encoder fallisce di continuo: il
     /// buffer non registra più e il motore va riavviato.
     pub video_lost: Option<String>,
+    /// Il gioco in primo piano non manda più immagini, nemmeno riaprendo la
+    /// cattura: le clip sarebbero un fotogramma fermo.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub video_stalled: bool,
     /// Statistiche del thread video (frame nuovi/ripetuti, tempi di codifica).
     pub video: String,
     /// Dispositivo audio mancante o sostituito dal predefinito, buffer su
@@ -218,6 +222,10 @@ pub(crate) trait VideoSource: Send {
     /// scollegata o driver riavviato): serve un motore nuovo.
     fn lost(&self) -> Option<String> {
         None
+    }
+    /// Vedi `EngineStatus::video_stalled`.
+    fn stalled(&self) -> bool {
+        false
     }
     /// Riapre la sessione di cattura della finestra, senza svuotare il buffer.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1120,6 +1128,8 @@ impl Engine {
             video: p.map(|p| p.shared.video.summary()).unwrap_or_default(),
             audio_note: p.and_then(Pipeline::notes),
             video_lost: p.and_then(Pipeline::video_lost),
+            video_stalled: p
+                .is_some_and(|p| lock(&p.video_source).as_ref().is_some_and(|s| s.stalled())),
         }
     }
 

@@ -234,6 +234,8 @@ mod app {
         /// Il gioco in `game_window` non è in primo piano (alt-tab, tasto
         /// Windows): al cambio la sessione di cattura si riapre.
         game_away: bool,
+        /// Avviso "immagine ferma" già dato per il gioco attuale.
+        stall_warned: bool,
         /// Eseguibile (minuscolo) del gioco in `game_window`, per "Non registrare".
         game_exe: String,
         /// Ultima app a schermo intero non riconosciuta come gioco (eseguibile,
@@ -505,6 +507,7 @@ mod app {
                 game_window: None,
                 skip_window: None,
                 game_away: false,
+                stall_warned: false,
                 game_exe: String::new(),
                 ignored: None,
                 launcher: HashMap::new(),
@@ -814,6 +817,17 @@ mod app {
                 self.update_tip();
                 return;
             }
+            // Il gioco non dà più immagini: si dice subito, invece di lasciar
+            // salvare clip con un fotogramma fermo. Una volta per gioco.
+            if st.video_stalled && !self.stall_warned && self.game_window.is_some() {
+                self.stall_warned = true;
+                log_msg(&format!("video fermo, il gioco non manda immagini: {st}"));
+                self.feedback_text(
+                    Kind::Error,
+                    "Il gioco non si lascia registrare",
+                    "Nel gioco scegli «Finestra senza bordi»",
+                );
+            }
             // Audio perso o tornato: si avvisa una volta, solo durante il gioco.
             if st.audio_note != self.audio_note {
                 if let Some(note) = &st.audio_note
@@ -973,6 +987,7 @@ mod app {
             }
             engine.follow_window(Some(hwnd));
             self.game_away = false;
+            self.stall_warned = false;
             self.game_exe = key;
             self.game_window = Some((hwnd, game));
             self.update_tip();
