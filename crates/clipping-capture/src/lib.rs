@@ -69,6 +69,8 @@ pub struct CaptureHealth {
     pub last_error: Option<String>,
     /// Riaperture della sessione perché il gioco non mandava più frame.
     pub reopened: u64,
+    /// Frame dello schermo scartati perché il gioco non era davvero a schermo.
+    pub hidden: u64,
     /// Il gioco in primo piano non manda frame nemmeno riaprendo.
     pub stalled: bool,
 }

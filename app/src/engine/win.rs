@@ -51,11 +51,12 @@ impl VideoSource for GpuCapture {
     fn health(&self) -> String {
         let h = self.capture.health();
         format!(
-            "{:?}, {} frame arrivati, {} consegnati, {} riaperture per video fermo, {}, {} errori, ultimo errore: {}",
+            "{:?}, {} frame arrivati, {} consegnati, {} riaperture per video fermo, {} scartati col gioco non a schermo, {}, {} errori, ultimo errore: {}",
             h.backend,
             h.frames_arrived,
             h.frames_delivered,
             h.reopened,
+            h.hidden,
             h.timing,
             h.errors,
             h.last_error.as_deref().unwrap_or("nessuno")
