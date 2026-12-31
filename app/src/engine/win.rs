@@ -51,10 +51,11 @@ impl VideoSource for GpuCapture {
     fn health(&self) -> String {
         let h = self.capture.health();
         format!(
-            "{:?}, {} frame arrivati, {} consegnati, {}, {} errori, ultimo errore: {}",
+            "{:?}, {} frame arrivati, {} consegnati, {} riaperture per video fermo, {}, {} errori, ultimo errore: {}",
             h.backend,
             h.frames_arrived,
             h.frames_delivered,
+            h.reopened,
             h.timing,
             h.errors,
             h.last_error.as_deref().unwrap_or("nessuno")
@@ -75,6 +76,10 @@ impl VideoSource for GpuCapture {
 
     fn restart_window(&self) {
         self.capture.restart_window();
+    }
+
+    fn stalled(&self) -> bool {
+        self.capture.health().stalled
     }
 
     fn lost(&self) -> Option<String> {

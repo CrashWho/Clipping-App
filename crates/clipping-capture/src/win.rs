@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -25,15 +25,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::{
-    Backend, CaptureHealth, FpsLimiter, MonitorInfo, POOL_SIZE, Target, WATCHDOG_TIMEOUT_US,
-    Watchdog, dxgi, wgc,
+    Backend, CaptureHealth, FpsLimiter, MonitorInfo, POOL_SIZE, StallGuard, Target,
+    WATCHDOG_TIMEOUT_US, Watchdog, dxgi, wgc,
 };
 
 /// `MONITORINFOF_PRIMARY` (WinUser.h).
@@ -216,6 +217,29 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .collect()
 }
 
+fn is_foreground(hwnd: isize) -> bool {
+    unsafe { GetForegroundWindow() }.0 as isize == hwnd
+}
+
+/// Nome device GDI del monitor che la finestra copre per intero, se lo copre.
+fn covered_monitor(hwnd: isize) -> Option<String> {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let mut r = RECT::default();
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: strutture locali con la loro dimensione.
+    unsafe {
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO)
+            .as_bool()
+            .then_some(())?;
+    }
+    let m = mi.monitorInfo.rcMonitor;
+    (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom)
+        .then(|| wide_to_string(&mi.szDevice))
+}
+
 /// Trova il monitor per `id` (nome device GDI); `None` → primario.
 fn find_monitor(id: Option<&str>) -> Result<(HMONITOR, String)> {
     let monitors = enum_monitors();
@@ -246,6 +270,9 @@ pub(crate) struct Stats {
     frames: AtomicU64,
     errors: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// Vedi `CaptureHealth::reopened` e `CaptureHealth::stalled`.
+    reopened: AtomicU64,
+    stalled: AtomicBool,
 }
 
 impl Stats {
@@ -269,6 +296,9 @@ pub(crate) struct FrameSink {
     /// Bersaglio cambiato ma sessione vecchia ancora aperta: i suoi frame non
     /// devono finire nel buffer del gioco nuovo.
     stale: Arc<AtomicBool>,
+    /// Gioco ripreso dallo schermo (HWND, 0 = no): i frame passano solo
+    /// mentre è in primo piano, così il desktop non finisce mai nella clip.
+    only_foreground: Arc<AtomicIsize>,
     on_frame: Box<dyn FnMut(Frame) + Send>,
 }
 
@@ -301,6 +331,10 @@ impl FrameSink {
         lock(&self.watchdog).on_frame(now_us());
         self.stats.arrived.fetch_add(1, Ordering::Relaxed);
         if self.stale.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let game = self.only_foreground.load(Ordering::Acquire);
+        if game != 0 && !is_foreground(game) {
             return Ok(());
         }
         if !self.limiter.accept(time_us) {
@@ -441,6 +475,7 @@ impl Capture {
         let watchdog = Arc::new(Mutex::new(Watchdog::new(WATCHDOG_TIMEOUT_US)));
         let stats = Arc::new(Stats::default());
         let stale = Arc::new(AtomicBool::new(false));
+        let only_foreground = Arc::new(AtomicIsize::new(0));
         let sink = Arc::new(Mutex::new(FrameSink {
             device: device.clone(),
             context,
@@ -451,6 +486,7 @@ impl Capture {
             watchdog: watchdog.clone(),
             stats: stats.clone(),
             stale: stale.clone(),
+            only_foreground: only_foreground.clone(),
             on_frame,
         }));
         let shared = Arc::new(Shared {
@@ -467,6 +503,7 @@ impl Capture {
             device: device.clone(),
             monitor: monitor.map(str::to_owned),
             sink,
+            only_foreground,
             watchdog,
             shared: shared.clone(),
         };
@@ -538,6 +575,8 @@ impl Capture {
             frames_delivered: stats.frames.load(Ordering::Relaxed),
             errors: stats.errors.load(Ordering::Relaxed),
             last_error: lock(&stats.last_error).clone(),
+            reopened: stats.reopened.load(Ordering::Relaxed),
+            stalled: stats.stalled.load(Ordering::Relaxed),
         }
     }
 
@@ -560,6 +599,8 @@ struct ControlThread {
     device: ID3D11Device,
     monitor: Option<String>,
     sink: Arc<Mutex<FrameSink>>,
+    /// Vedi `FrameSink::only_foreground`.
+    only_foreground: Arc<AtomicIsize>,
     watchdog: Arc<Mutex<Watchdog>>,
     shared: Arc<Shared>,
 }
@@ -581,6 +622,7 @@ impl ControlThread {
         let mut dxgi = None;
         // Finestra catturata ora e il relativo item WGC.
         let mut window: Option<(isize, wgc::WgcCapture)> = None;
+        let mut stall = StallGuard::default();
 
         if *lock(&self.shared.target) == Target::Monitor {
             match self.start_monitor(hmonitor, &id) {
@@ -613,7 +655,10 @@ impl ControlThread {
                 if let Some(d) = dxgi.take() {
                     d.stop();
                 }
+                self.only_foreground.store(0, Ordering::Release);
                 self.shared.stale.store(false, Ordering::Release);
+                stall = StallGuard::default();
+                self.shared.stats.stalled.store(false, Ordering::Relaxed);
                 let now = match wanted {
                     Target::Idle => Target::Idle,
                     Target::Window(h) => {
@@ -654,7 +699,56 @@ impl ControlThread {
                 continue;
             }
 
-            // Riapertura della sessione della finestra (cursore fermo a schermo).
+            // Gioco in primo piano che non manda più frame: a schermo intero
+            // esclusivo (es. Apex) WGC dà solo il primo e poi tace, senza
+            // errori. Prima si riapre la sessione; se non basta si riprende il
+            // gioco dallo schermo, finché lo copre tutto ed è in primo piano.
+            if let Target::Window(h) = active {
+                let stats = &self.shared.stats;
+                if dxgi.is_some() && is_foreground(h) && covered_monitor(h).is_none() {
+                    // Passato in finestra: di nuovo solo la sua finestra.
+                    if let Some(d) = dxgi.take() {
+                        d.stop();
+                    }
+                    self.only_foreground.store(0, Ordering::Release);
+                    stall = StallGuard::default();
+                    window = self.open_window(h);
+                    continue;
+                }
+                if stall.check(
+                    now_us(),
+                    stats.arrived.load(Ordering::Relaxed),
+                    is_foreground(h),
+                ) && dxgi.is_none()
+                {
+                    stats.reopened.fetch_add(1, Ordering::Relaxed);
+                    if stall.reopened() >= 2
+                        && let Some(id) = covered_monitor(h)
+                    {
+                        self.only_foreground.store(h, Ordering::Release);
+                        match dxgi::DxgiCapture::start(&self.device, &id, self.sink.clone()) {
+                            Ok(d) => {
+                                dxgi = Some(d);
+                                if let Some((_, w)) = window.take() {
+                                    w.stop();
+                                }
+                                self.shared.set_backend(Backend::Dxgi);
+                            }
+                            Err(e) => {
+                                self.only_foreground.store(0, Ordering::Release);
+                                stats.record_error(e.context("cattura del gioco dallo schermo"));
+                            }
+                        }
+                    }
+                    if dxgi.is_none() {
+                        self.shared.restart.store(true, Ordering::Release);
+                    }
+                }
+                stats.stalled.store(stall.stalled(), Ordering::Relaxed);
+            }
+
+            // Riapertura della sessione della finestra (cursore fermo a schermo,
+            // video fermo).
             // Il watchdog non si riarma: a gioco ridotto a icona i frame non
             // arrivano e la registrazione non deve fermarsi per questo.
             if self.shared.restart.swap(false, Ordering::AcqRel)
@@ -662,19 +756,7 @@ impl ControlThread {
                 && let Some((_, w)) = window.take()
             {
                 w.stop();
-                match wgc::WgcCapture::start_window(
-                    &self.device,
-                    HWND(h as *mut c_void),
-                    self.sink.clone(),
-                ) {
-                    Ok(w) => window = Some((h, w)),
-                    Err(e) => {
-                        self.shared
-                            .stats
-                            .record_error(e.context("riapertura cattura del gioco"));
-                        *lock(&self.shared.target) = Target::Idle;
-                    }
-                }
+                window = self.open_window(h);
                 continue;
             }
 
@@ -727,6 +809,24 @@ impl ControlThread {
         }
         if let Some(d) = dxgi {
             d.stop();
+        }
+    }
+
+    /// Riapre la sessione WGC della finestra; se non si può, cattura ferma.
+    fn open_window(&self, h: isize) -> Option<(isize, wgc::WgcCapture)> {
+        match wgc::WgcCapture::start_window(&self.device, HWND(h as *mut c_void), self.sink.clone())
+        {
+            Ok(w) => {
+                self.shared.set_backend(Backend::WgcWindow);
+                Some((h, w))
+            }
+            Err(e) => {
+                self.shared
+                    .stats
+                    .record_error(e.context("riapertura cattura del gioco"));
+                *lock(&self.shared.target) = Target::Idle;
+                None
+            }
         }
     }
 

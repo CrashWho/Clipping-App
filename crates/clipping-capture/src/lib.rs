@@ -7,7 +7,7 @@
 
 pub mod watchdog;
 
-pub use watchdog::Watchdog;
+pub use watchdog::{StallGuard, Watchdog};
 
 #[cfg(windows)]
 mod dxgi;
@@ -67,6 +67,10 @@ pub struct CaptureHealth {
     /// Errori dei backend (copia, acquisizione, ricreazione) dall'avvio.
     pub errors: u64,
     pub last_error: Option<String>,
+    /// Riaperture della sessione perché il gioco non mandava più frame.
+    pub reopened: u64,
+    /// Il gioco in primo piano non manda frame nemmeno riaprendo.
+    pub stalled: bool,
 }
 
 /// Un monitor collegato. `id` è il nome device GDI (es. `\\.\DISPLAY1`).
