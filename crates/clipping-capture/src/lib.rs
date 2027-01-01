@@ -7,7 +7,7 @@
 
 pub mod watchdog;
 
-pub use watchdog::{StallGuard, Watchdog};
+pub use watchdog::{ReturnGuard, StallGuard, Watchdog};
 
 #[cfg(windows)]
 mod amd;
