@@ -42,17 +42,17 @@ impl Watchdog {
 }
 
 /// Finestra di controllo di [`StallGuard`]; raddoppia a ogni riapertura inutile.
-const STALL_WINDOW_US: i64 = 2_000_000;
+const STALL_WINDOW_US: i64 = 1_000_000;
 /// Meno frame di così in una finestra = video fermo. Più di uno, perché una
 /// sessione WGC appena aperta consegna subito un frame anche se poi tace.
 const STALL_MIN_FRAMES: u64 = 10;
 /// Riaperture inutili di fila (circa 30 s) dopo cui il gioco è dato per non
 /// catturabile.
-const STALL_GIVE_UP: u32 = 4;
+const STALL_GIVE_UP: u32 = 5;
 
 /// Si accorge che un gioco in primo piano ha smesso di mandare frame (un gioco
 /// ne presenta sempre, anche a immagine ferma) e dice quando riaprire la
-/// sessione di cattura. Puro: tempo e contatore arrivano dall'esterno.
+/// sessione o cambiare modo di cattura. Puro: tempo e contatore arrivano dall'esterno.
 #[derive(Debug, Clone, Default)]
 pub struct StallGuard {
     /// Inizio della finestra di controllo e frame arrivati fino ad allora.
@@ -62,7 +62,7 @@ pub struct StallGuard {
 
 impl StallGuard {
     /// Da chiamare di continuo con il totale dei frame arrivati. `true` = la
-    /// sessione va riaperta ora.
+    /// cattura va riaperta o cambiata ora.
     pub fn check(&mut self, now_us: i64, frames: u64, foreground: bool) -> bool {
         if !foreground {
             // Ridotto a icona o coperto: è normale che non arrivi niente.
@@ -94,6 +94,62 @@ impl StallGuard {
     /// Riaprire non basta: il gioco non si lascia catturare.
     pub fn stalled(&self) -> bool {
         self.reopened >= STALL_GIVE_UP
+    }
+}
+
+/// Secondi buoni di fila dalla finestra prima di tornarci.
+const RETURN_GOOD_WINDOWS: u32 = 2;
+/// Ritorni finiti di nuovo in un video fermo dopo cui non si riprova più.
+const RETURN_MAX_FAILED: u32 = 2;
+
+/// Mentre il gioco è ripreso dallo schermo, dice quando la sua finestra manda
+/// di nuovo frame e si può tornare a riprendere solo quella. Puro come
+/// [`StallGuard`].
+#[derive(Debug, Clone, Default)]
+pub struct ReturnGuard {
+    window: Option<(i64, u64)>,
+    good: u32,
+    returned: bool,
+    failed: u32,
+}
+
+impl ReturnGuard {
+    /// Si passa allo schermo. Se ci si era appena tornati dalla finestra, quel
+    /// ritorno è fallito.
+    pub fn left_window(&mut self) {
+        if std::mem::take(&mut self.returned) {
+            self.failed += 1;
+        }
+        self.window = None;
+        self.good = 0;
+    }
+
+    /// Da chiamare di continuo con il totale dei frame arrivati dalla
+    /// finestra. `true` = si torna alla finestra ora.
+    pub fn check(&mut self, now_us: i64, frames: u64, visible: bool) -> bool {
+        if !visible || self.failed >= RETURN_MAX_FAILED {
+            self.window = None;
+            self.good = 0;
+            return false;
+        }
+        let Some((start, seen)) = self.window else {
+            self.window = Some((now_us, frames));
+            return false;
+        };
+        if now_us.saturating_sub(start) < STALL_WINDOW_US {
+            return false;
+        }
+        self.window = Some((now_us, frames));
+        if frames.saturating_sub(seen) < STALL_MIN_FRAMES {
+            self.good = 0;
+            return false;
+        }
+        self.good += 1;
+        if self.good < RETURN_GOOD_WINDOWS {
+            return false;
+        }
+        self.returned = true;
+        true
     }
 }
 
@@ -176,7 +232,7 @@ mod tests {
         assert!(run(&mut g, 0, 10, |s| s as u64 * 60).is_empty());
         // Fermo dal secondo 10: riaperture a distanza crescente.
         let at = run(&mut g, 10, 40, |_| 540);
-        assert_eq!(at.len(), 4, "{at:?}");
+        assert_eq!(at.len(), 5, "{at:?}");
         assert!(at[0] <= 12, "{at:?}");
         assert!(at.windows(3).all(|w| w[2] - w[1] > w[1] - w[0]), "{at:?}");
         assert!(g.stalled());
@@ -204,5 +260,45 @@ mod tests {
         let mut g = StallGuard::default();
         assert!((0..400).all(|k| !g.check(k * 250_000, 0, false)));
         assert!(!g.stalled());
+    }
+
+    fn run_return(g: &mut ReturnGuard, secs: i64, frames: impl Fn(i64) -> u64) -> Option<i64> {
+        (0..secs * 4).find(|k| g.check(k * 250_000, frames(k / 4), true))
+    }
+
+    #[test]
+    fn returns_when_window_sends_again() {
+        let mut g = ReturnGuard::default();
+        g.left_window();
+        assert_eq!(run_return(&mut g, 30, |_| 1), None);
+        // L'orologio della prova riparte da zero.
+        g.left_window();
+        assert!(run_return(&mut g, 30, |s| s as u64 * 60).is_some());
+    }
+
+    #[test]
+    fn single_frames_do_not_return() {
+        let mut g = ReturnGuard::default();
+        g.left_window();
+        // Un frame ogni tanto (sessione appena riaperta) non basta.
+        assert_eq!(run_return(&mut g, 60, |s| s as u64), None);
+    }
+
+    #[test]
+    fn stops_bouncing_after_failed_returns() {
+        let mut g = ReturnGuard::default();
+        g.left_window();
+        for _ in 0..RETURN_MAX_FAILED {
+            assert!(run_return(&mut g, 30, |s| s as u64 * 60).is_some());
+            g.left_window();
+        }
+        assert_eq!(run_return(&mut g, 60, |s| s as u64 * 60), None);
+    }
+
+    #[test]
+    fn no_return_while_hidden() {
+        let mut g = ReturnGuard::default();
+        g.left_window();
+        assert!((0..400).all(|k| !g.check(k * 250_000, k as u64 * 15, false)));
     }
 }

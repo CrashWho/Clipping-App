@@ -7,8 +7,10 @@
 
 pub mod watchdog;
 
-pub use watchdog::{StallGuard, Watchdog};
+pub use watchdog::{ReturnGuard, StallGuard, Watchdog};
 
+#[cfg(windows)]
+mod amd;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
@@ -41,6 +43,8 @@ pub enum Backend {
     Dxgi,
     /// WGC su una finestra (il gioco), non sul monitor.
     WgcWindow,
+    /// Lo schermo dal driver AMD (AMD Direct Capture).
+    Amd,
 }
 
 /// Cosa catturare.

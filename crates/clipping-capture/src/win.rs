@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::{
-    Backend, CaptureHealth, FpsLimiter, MonitorInfo, POOL_SIZE, StallGuard, Target,
-    WATCHDOG_TIMEOUT_US, Watchdog, dxgi, wgc,
+    Backend, CaptureHealth, FpsLimiter, MonitorInfo, POOL_SIZE, ReturnGuard, StallGuard, Target,
+    WATCHDOG_TIMEOUT_US, Watchdog, amd, dxgi, wgc,
 };
 
 /// `MONITORINFOF_PRIMARY` (WinUser.h).
@@ -307,6 +307,8 @@ pub(crate) struct Stats {
     /// Vedi `CaptureHealth::reopened` e `CaptureHealth::stalled`.
     reopened: AtomicU64,
     hidden: AtomicU64,
+    /// Frame arrivati da WGC mentre si riprende lo schermo (non registrati).
+    window_frames: AtomicU64,
     stalled: AtomicBool,
 }
 
@@ -348,6 +350,16 @@ impl FrameSink {
         if let Err(e) = self.try_push(src, time_us) {
             self.stats.record_error(e);
         }
+    }
+
+    /// Frame da WGC. Se il gioco è ripreso dallo schermo la finestra si tiene
+    /// aperta solo per sapere quando torna a mandare frame: si contano e basta.
+    pub(crate) fn push_wgc(&mut self, src: &ID3D11Texture2D, time_us: i64) {
+        if self.only_foreground.load(Ordering::Acquire) != 0 {
+            self.stats.window_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.push(src, time_us);
     }
 
     pub(crate) fn record_error(&self, e: impl std::fmt::Display) {
@@ -445,6 +457,7 @@ impl FrameSink {
 const BACKEND_WGC: u8 = 0;
 const BACKEND_DXGI: u8 = 1;
 const BACKEND_WGC_WINDOW: u8 = 2;
+const BACKEND_AMD: u8 = 3;
 
 struct Shared {
     stop: AtomicBool,
@@ -468,6 +481,7 @@ impl Shared {
             Backend::Wgc => BACKEND_WGC,
             Backend::Dxgi => BACKEND_DXGI,
             Backend::WgcWindow => BACKEND_WGC_WINDOW,
+            Backend::Amd => BACKEND_AMD,
         };
         self.backend.store(v, Ordering::Release);
     }
@@ -578,6 +592,7 @@ impl Capture {
         match self.shared.backend.load(Ordering::Acquire) {
             BACKEND_WGC => Backend::Wgc,
             BACKEND_WGC_WINDOW => Backend::WgcWindow,
+            BACKEND_AMD => Backend::Amd,
             _ => Backend::Dxgi,
         }
     }
@@ -670,9 +685,14 @@ impl ControlThread {
 
         let mut wgc = None;
         let mut dxgi = None;
+        // Schermo dal driver AMD: solo al posto della finestra del gioco.
+        let mut amd: Option<amd::AmdCapture> = None;
         // Finestra catturata ora e il relativo item WGC.
         let mut window: Option<(isize, wgc::WgcCapture)> = None;
         let mut stall = StallGuard::default();
+        let mut back = ReturnGuard::default();
+        // Frame arrivati quando è partita la cattura AMD.
+        let mut amd_from = 0u64;
 
         if *lock(&self.shared.target) == Target::Monitor {
             match self.start_monitor(hmonitor, &id) {
@@ -705,9 +725,13 @@ impl ControlThread {
                 if let Some(d) = dxgi.take() {
                     d.stop();
                 }
+                if let Some(a) = amd.take() {
+                    a.stop();
+                }
                 self.only_foreground.store(0, Ordering::Release);
                 self.shared.stale.store(false, Ordering::Release);
                 stall = StallGuard::default();
+                back = ReturnGuard::default();
                 self.shared.stats.stalled.store(false, Ordering::Relaxed);
                 let now = match wanted {
                     Target::Idle => Target::Idle,
@@ -751,54 +775,76 @@ impl ControlThread {
 
             // Gioco in primo piano che non manda più frame: a schermo intero
             // esclusivo (es. Apex) WGC dà solo il primo e poi tace, senza
-            // errori. Prima si riapre la sessione; se non basta si riprende il
-            // gioco dallo schermo, finché lo copre tutto ed è in primo piano.
+            // errori. Dopo un secondo si riprende il gioco dallo schermo,
+            // finché lo copre tutto ed è in primo piano: col driver AMD dove
+            // c'è, altrimenti (o se tace) con DXGI. La sessione della finestra
+            // resta aperta: se manda di nuovo frame si torna a quella.
             if let Target::Window(h) = active {
                 let stats = &self.shared.stats;
-                if dxgi.is_some() {
-                    self.shown.store(on_screen(h), Ordering::Release);
-                }
-                if dxgi.is_some()
-                    && is_foreground(h)
-                    && !is_minimized(h)
-                    && covered_monitor(h).is_none()
-                {
-                    // Passato in finestra: di nuovo solo la sua finestra.
-                    if let Some(d) = dxgi.take() {
-                        d.stop();
+                let arrived = stats.arrived.load(Ordering::Relaxed);
+                if dxgi.is_some() || amd.is_some() {
+                    let visible = on_screen(h);
+                    self.shown.store(visible, Ordering::Release);
+                    let windowed =
+                        is_foreground(h) && !is_minimized(h) && covered_monitor(h).is_none();
+                    let frames = stats.window_frames.load(Ordering::Relaxed);
+                    if windowed || back.check(now_us(), frames, visible) {
+                        if let Some(d) = dxgi.take() {
+                            d.stop();
+                        }
+                        if let Some(a) = amd.take() {
+                            a.stop();
+                        }
+                        self.only_foreground.store(0, Ordering::Release);
+                        stall = StallGuard::default();
+                        if window.is_some() {
+                            self.shared.set_backend(Backend::WgcWindow);
+                        } else {
+                            window = self.open_window(h);
+                        }
+                        continue;
                     }
-                    self.only_foreground.store(0, Ordering::Release);
-                    stall = StallGuard::default();
-                    window = self.open_window(h);
-                    continue;
                 }
-                if stall.check(
-                    now_us(),
-                    stats.arrived.load(Ordering::Relaxed),
-                    is_foreground(h),
-                ) && dxgi.is_none()
-                {
+                if stall.check(now_us(), arrived, is_foreground(h)) && dxgi.is_none() {
                     stats.reopened.fetch_add(1, Ordering::Relaxed);
-                    if stall.reopened() >= 2
-                        && let Some((id, _)) = covered_monitor(h)
-                    {
+                    // Il driver AMD ha già dato immagini: può essere il gioco
+                    // fermo in un caricamento, si aspetta di più.
+                    let amd_busy =
+                        amd.is_some() && arrived - amd_from >= 10 && stall.reopened() < 3;
+                    if !amd_busy && let Some((id, _)) = covered_monitor(h) {
+                        if amd.is_none() {
+                            back.left_window();
+                        }
                         self.shown.store(on_screen(h), Ordering::Release);
                         self.only_foreground.store(h, Ordering::Release);
-                        match dxgi::DxgiCapture::start(&self.device, &id, self.sink.clone()) {
-                            Ok(d) => {
-                                dxgi = Some(d);
-                                if let Some((_, w)) = window.take() {
-                                    w.stop();
+                        if let Some(a) = amd.take() {
+                            // Anche il driver tace: resta DXGI.
+                            a.stop();
+                        } else {
+                            match amd::AmdCapture::start(&self.device, &id, self.sink.clone()) {
+                                Ok(a) => {
+                                    amd = Some(a);
+                                    amd_from = arrived;
+                                    self.shared.set_backend(Backend::Amd);
                                 }
-                                self.shared.set_backend(Backend::Dxgi);
+                                Err(e) => stats.record_error(e.context("cattura AMD")),
                             }
-                            Err(e) => {
-                                self.only_foreground.store(0, Ordering::Release);
-                                stats.record_error(e.context("cattura del gioco dallo schermo"));
+                        }
+                        if amd.is_none() {
+                            match dxgi::DxgiCapture::start(&self.device, &id, self.sink.clone()) {
+                                Ok(d) => {
+                                    dxgi = Some(d);
+                                    self.shared.set_backend(Backend::Dxgi);
+                                }
+                                Err(e) => {
+                                    self.only_foreground.store(0, Ordering::Release);
+                                    self.shared.set_backend(Backend::WgcWindow);
+                                    stats.record_error(e.context("cattura del gioco dallo schermo"))
+                                }
                             }
                         }
                     }
-                    if dxgi.is_none() {
+                    if dxgi.is_none() && amd.is_none() {
                         self.shared.restart.store(true, Ordering::Release);
                     }
                 }
@@ -826,7 +872,10 @@ impl ControlThread {
                     if let Some((_, w)) = &window {
                         let failed = if w.is_closed() {
                             None
-                        } else if lock(&self.watchdog).expired(now_us()) {
+                        } else if dxgi.is_none()
+                            && amd.is_none()
+                            && lock(&self.watchdog).expired(now_us())
+                        {
                             Some("nessun frame dalla finestra del gioco")
                         } else {
                             continue;
@@ -862,6 +911,9 @@ impl ControlThread {
         if let Some((_, w)) = window {
             w.stop();
         }
+        if let Some(a) = amd {
+            a.stop();
+        }
         if let Some(w) = wgc {
             w.stop();
         }
@@ -875,7 +927,11 @@ impl ControlThread {
         match wgc::WgcCapture::start_window(&self.device, HWND(h as *mut c_void), self.sink.clone())
         {
             Ok(w) => {
-                self.shared.set_backend(Backend::WgcWindow);
+                // Con lo schermo in uso questa sessione serve solo a sapere
+                // quando tornare alla finestra.
+                if self.only_foreground.load(Ordering::Acquire) == 0 {
+                    self.shared.set_backend(Backend::WgcWindow);
+                }
                 Some((h, w))
             }
             Err(e) => {

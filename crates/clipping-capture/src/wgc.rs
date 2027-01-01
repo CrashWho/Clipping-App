@@ -176,7 +176,7 @@ fn on_frame_arrived(
     let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
     // La copia nel pool interno avviene qui: il buffer WGC si libera alla Close.
     let mut sink = lock(sink);
-    sink.push(&texture, time_us);
+    sink.push_wgc(&texture, time_us);
     drop(texture);
     frame.Close()?;
     let done = crate::win::now_us();

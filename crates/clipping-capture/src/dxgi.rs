@@ -20,8 +20,9 @@ use crate::win::{FrameSink, lock, now_us, qpc_ticks_to_us};
 const ACQUIRE_TIMEOUT_MS: u32 = 100;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Trova l'output con nome device `name` sull'adapter di `device`.
-fn find_output(device: &ID3D11Device, name: &str) -> Result<IDXGIOutput1> {
+/// Trova l'output con nome device `name` sull'adapter di `device`, e il suo
+/// indice.
+pub(crate) fn find_output(device: &ID3D11Device, name: &str) -> Result<(IDXGIOutput1, u32)> {
     let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter() }?;
     for i in 0.. {
         let output = match unsafe { adapter.EnumOutputs(i) } {
@@ -36,7 +37,7 @@ fn find_output(device: &ID3D11Device, name: &str) -> Result<IDXGIOutput1> {
             .position(|&c| c == 0)
             .unwrap_or(desc.DeviceName.len());
         if String::from_utf16_lossy(&desc.DeviceName[..end]).eq_ignore_ascii_case(name) {
-            return Ok(output.cast()?);
+            return Ok((output.cast()?, i));
         }
     }
     Err(anyhow!("output {name} non trovato sull'adapter del device"))
@@ -63,7 +64,7 @@ impl DxgiCapture {
         monitor_id: &str,
         sink: Arc<Mutex<FrameSink>>,
     ) -> Result<Self> {
-        let output = find_output(device, monitor_id)?;
+        let (output, _) = find_output(device, monitor_id)?;
         let dup = duplicate(&output, device)?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
