@@ -15,7 +15,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -29,7 +29,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, WindowFromPoint,
+};
 use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::{
@@ -221,8 +226,37 @@ fn is_foreground(hwnd: isize) -> bool {
     unsafe { GetForegroundWindow() }.0 as isize == hwnd
 }
 
-/// Nome device GDI del monitor che la finestra copre per intero, se lo copre.
-fn covered_monitor(hwnd: isize) -> Option<String> {
+fn is_minimized(hwnd: isize) -> bool {
+    unsafe { IsIconic(HWND(hwnd as *mut c_void)) }.as_bool()
+}
+
+/// `true` se a schermo si vede davvero il gioco. Il primo piano da solo non
+/// basta: dopo un alt-tab da schermo intero esclusivo Windows può dare per
+/// attiva la finestra del gioco mentre il monitor mostra ancora il desktop.
+fn on_screen(hwnd: isize) -> bool {
+    if !is_foreground(hwnd) || is_minimized(hwnd) {
+        return false;
+    }
+    let Some((_, m)) = covered_monitor(hwnd) else {
+        return false;
+    };
+    // Per Windows c'è un'app a schermo intero (barra delle applicazioni sotto).
+    // SAFETY: nessun argomento.
+    let state = unsafe { SHQueryUserNotificationState() };
+    if !matches!(state, Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN)) {
+        return false;
+    }
+    // Niente sopra il gioco al centro e in basso, dove sta la barra.
+    let game = HWND(hwnd as *mut c_void);
+    let x = (m.left + m.right) / 2;
+    [(m.top + m.bottom) / 2, m.bottom - 4]
+        .into_iter()
+        // SAFETY: solo handle e coordinate, nessun puntatore.
+        .all(|y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } == game)
+}
+
+/// Nome device GDI e area del monitor che la finestra copre per intero.
+fn covered_monitor(hwnd: isize) -> Option<(String, RECT)> {
     let hwnd = HWND(hwnd as *mut c_void);
     let mut r = RECT::default();
     let mut mi = MONITORINFOEXW::default();
@@ -237,7 +271,7 @@ fn covered_monitor(hwnd: isize) -> Option<String> {
     }
     let m = mi.monitorInfo.rcMonitor;
     (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom)
-        .then(|| wide_to_string(&mi.szDevice))
+        .then(|| (wide_to_string(&mi.szDevice), m))
 }
 
 /// Trova il monitor per `id` (nome device GDI); `None` → primario.
@@ -272,6 +306,7 @@ pub(crate) struct Stats {
     last_error: Mutex<Option<String>>,
     /// Vedi `CaptureHealth::reopened` e `CaptureHealth::stalled`.
     reopened: AtomicU64,
+    hidden: AtomicU64,
     stalled: AtomicBool,
 }
 
@@ -299,6 +334,9 @@ pub(crate) struct FrameSink {
     /// Gioco ripreso dallo schermo (HWND, 0 = no): i frame passano solo
     /// mentre è in primo piano, così il desktop non finisce mai nella clip.
     only_foreground: Arc<AtomicIsize>,
+    /// Il thread di controllo ha visto il gioco a schermo (`on_screen`) da
+    /// quando è tornato in primo piano. Si azzera appena lo perde.
+    shown: Arc<AtomicBool>,
     on_frame: Box<dyn FnMut(Frame) + Send>,
 }
 
@@ -334,8 +372,14 @@ impl FrameSink {
             return Ok(());
         }
         let game = self.only_foreground.load(Ordering::Acquire);
-        if game != 0 && !is_foreground(game) {
-            return Ok(());
+        if game != 0 {
+            if !is_foreground(game) {
+                self.shown.store(false, Ordering::Release);
+            }
+            if !self.shown.load(Ordering::Acquire) {
+                self.stats.hidden.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
         }
         if !self.limiter.accept(time_us) {
             return Ok(());
@@ -476,6 +520,7 @@ impl Capture {
         let stats = Arc::new(Stats::default());
         let stale = Arc::new(AtomicBool::new(false));
         let only_foreground = Arc::new(AtomicIsize::new(0));
+        let shown = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(Mutex::new(FrameSink {
             device: device.clone(),
             context,
@@ -487,6 +532,7 @@ impl Capture {
             stats: stats.clone(),
             stale: stale.clone(),
             only_foreground: only_foreground.clone(),
+            shown: shown.clone(),
             on_frame,
         }));
         let shared = Arc::new(Shared {
@@ -504,6 +550,7 @@ impl Capture {
             monitor: monitor.map(str::to_owned),
             sink,
             only_foreground,
+            shown,
             watchdog,
             shared: shared.clone(),
         };
@@ -576,6 +623,7 @@ impl Capture {
             errors: stats.errors.load(Ordering::Relaxed),
             last_error: lock(&stats.last_error).clone(),
             reopened: stats.reopened.load(Ordering::Relaxed),
+            hidden: stats.hidden.load(Ordering::Relaxed),
             stalled: stats.stalled.load(Ordering::Relaxed),
         }
     }
@@ -601,6 +649,8 @@ struct ControlThread {
     sink: Arc<Mutex<FrameSink>>,
     /// Vedi `FrameSink::only_foreground`.
     only_foreground: Arc<AtomicIsize>,
+    /// Vedi `FrameSink::shown`.
+    shown: Arc<AtomicBool>,
     watchdog: Arc<Mutex<Watchdog>>,
     shared: Arc<Shared>,
 }
@@ -705,7 +755,14 @@ impl ControlThread {
             // gioco dallo schermo, finché lo copre tutto ed è in primo piano.
             if let Target::Window(h) = active {
                 let stats = &self.shared.stats;
-                if dxgi.is_some() && is_foreground(h) && covered_monitor(h).is_none() {
+                if dxgi.is_some() {
+                    self.shown.store(on_screen(h), Ordering::Release);
+                }
+                if dxgi.is_some()
+                    && is_foreground(h)
+                    && !is_minimized(h)
+                    && covered_monitor(h).is_none()
+                {
                     // Passato in finestra: di nuovo solo la sua finestra.
                     if let Some(d) = dxgi.take() {
                         d.stop();
@@ -723,8 +780,9 @@ impl ControlThread {
                 {
                     stats.reopened.fetch_add(1, Ordering::Relaxed);
                     if stall.reopened() >= 2
-                        && let Some(id) = covered_monitor(h)
+                        && let Some((id, _)) = covered_monitor(h)
                     {
+                        self.shown.store(on_screen(h), Ordering::Release);
                         self.only_foreground.store(h, Ordering::Release);
                         match dxgi::DxgiCapture::start(&self.device, &id, self.sink.clone()) {
                             Ok(d) => {
